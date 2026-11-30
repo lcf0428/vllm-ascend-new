@@ -29,7 +29,8 @@ class ExclusiveExpertPool:
         self.lock = threading.RLock()
         # Redundant resident copies, valid in the caller's ordered DMA stream.
         # An early D2H can still be pending: never read payloads on the CPU.
-        self.shadows = OrderedDict()
+        self._layer_shadows = {}
+        self.shadow_experts_per_layer = 0
         self.shadow_free = {}
         self.shadow_targets = set()
         self.shadow_capacity_bytes = 0
@@ -37,38 +38,43 @@ class ExclusiveExpertPool:
                                  reactive_d2h=0, retained=0, evicted=0, backup_bytes=0, saved_bytes=0,
                                  reactive_bytes=0)
 
-    def configure_shadow_cache(self, capacity_bytes, allocate):
-        """Preallocate a bounded cache, round-robin across distinct layouts."""
+    @property
+    def shadows(self):
+        """Snapshot of resident backups for diagnostics; hot paths stay per-layer."""
         with self.lock:
-            if self.shadow_capacity_bytes:
+            return {(idx, eid): bundle for idx, entries in self._layer_shadows.items()
+                    for eid, bundle in entries.items()}
+
+    def configure_shadow_cache(self, experts_per_layer, allocate):
+        """Reserve exactly N complete pinned expert bundles for every layer."""
+        if type(experts_per_layer) is not int or experts_per_layer <= 0:
+            raise ValueError("Host cache experts per layer must be a positive integer")
+        with self.lock:
+            if self.shadow_experts_per_layer:
                 raise RuntimeError("Host shadow cache is already configured")
             templates = {}
             for (idx, _), bundle in self.host.items():
-                templates.setdefault(self.layouts[idx], bundle)
-            remaining = capacity_bytes
-            while True:
-                progress = False
-                for layout, template in templates.items():
-                    size = sum(t.untyped_storage().nbytes() for t in template.values())
-                    if size <= 0:
-                        raise ValueError("Host shadow cache requires nonempty expert bundles")
-                    if size <= remaining:
-                        self.shadow_free.setdefault(layout, []).append(allocate(template))
-                        remaining -= size
-                        self.shadow_capacity_bytes += size
-                        progress = True
-                if not progress:
-                    break
-            if not self.shadow_capacity_bytes:
-                raise ValueError("exclusive_host_cache_size_mb cannot hold even one expert bundle")
+                templates.setdefault(idx, bundle)
+            if not templates or set(templates) != set(self.layouts):
+                raise ValueError("Add all layers before configuring the Host shadow cache")
+            if any(sum(t.untyped_storage().nbytes() for t in template.values()) <= 0
+                   for template in templates.values()):
+                raise ValueError("Host shadow cache requires nonempty expert bundles")
+            free = {idx: [allocate(template) for _ in range(experts_per_layer)]
+                    for idx, template in templates.items()}
+            capacity_bytes = sum(t.untyped_storage().nbytes()
+                                 for bundles in free.values() for bundle in bundles for t in bundle.values())
+            self.shadow_free = free
+            self._layer_shadows = {idx: OrderedDict() for idx in templates}
+            self.shadow_experts_per_layer = experts_per_layer
+            self.shadow_capacity_bytes = capacity_bytes
 
-    def _take_shadow_buffer(self, layout, shadows, free, protected):
-        if free.get(layout):
-            return free[layout].pop()
-        for key in list(shadows):
-            if key not in protected and self.layouts[key[0]] == layout:
-                return shadows.pop(key)
-        return None
+    @staticmethod
+    def _take_shadow_buffer(shadows, free, protected):
+        if free:
+            return free.pop()
+        candidate = next((eid for eid in shadows if eid not in protected), None)
+        return None if candidate is None else shadows.pop(candidate)
 
     def prefetch_backups(self, layer_idx, victims, early_d2h, prepare, enqueue):
         """Reserve victim backups without changing residency or waiting for DMA.
@@ -82,16 +88,17 @@ class ExclusiveExpertPool:
                 raise RuntimeError("Exclusive expert pool is poisoned after a transfer failure")
             slots = {eid: slot for (idx, slot), eid in self.resident.items() if idx == layer_idx}
             victims = list(dict.fromkeys(eid for eid in victims if eid in slots))
-            targets = {(layer_idx, eid) for eid in victims}
-            shadows = self.shadows.copy()
-            free = {layout: list(bundles) for layout, bundles in self.shadow_free.items()}
+            targets = set(victims)
+            previous = self._layer_shadows.get(layer_idx, OrderedDict())
+            shadows = previous.copy()
+            free = list(self.shadow_free.get(layer_idx, ()))
             plan = []
             for eid in victims:
-                key = (layer_idx, eid)
+                key = eid
                 if key in shadows:
                     shadows.move_to_end(key)
                 elif early_d2h:
-                    buffer = self._take_shadow_buffer(self.layouts[layer_idx], shadows, free, targets)
+                    buffer = self._take_shadow_buffer(shadows, free, targets)
                     if buffer is not None:
                         shadows[key] = buffer
                         plan.append((slots[eid], eid, buffer))
@@ -107,8 +114,11 @@ class ExclusiveExpertPool:
             self.shadow_stats["backup_d2h"] += len(plan)
             self.shadow_stats["backup_bytes"] += sum(
                 t.untyped_storage().nbytes() for _, _, b in plan for t in b.values())
-            self.shadow_stats["evicted"] += len(set(self.shadows) - set(shadows))
-            self.shadows, self.shadow_free, self.shadow_targets = shadows, free, targets
+            self.shadow_stats["evicted"] += len(set(previous) - set(shadows))
+            if self.shadow_experts_per_layer:
+                self._layer_shadows[layer_idx] = shadows
+                self.shadow_free[layer_idx] = free
+            self.shadow_targets = {(layer_idx, eid) for eid in targets}
 
     @staticmethod
     def layout(bundle):
@@ -122,6 +132,8 @@ class ExclusiveExpertPool:
         weight backup. Dense bundles remain accepted for existing callers.
         """
         with self.lock:
+            if self.shadow_experts_per_layer:
+                raise RuntimeError("Cannot add layers after Host shadow cache configuration")
             if layer_idx in self.layouts:
                 raise RuntimeError("Exclusive layer was already initialized")
             template = next(bundle for bundle in bundles if bundle is not None)
@@ -182,27 +194,29 @@ class ExclusiveExpertPool:
                 raise ValueError("Exclusive batch contains duplicate incoming experts")
             layout = self.layouts[layer_idx]
             spare = self.spares[layout]
-            shadows = self.shadows.copy()
-            free = {key: list(bundles) for key, bundles in self.shadow_free.items()}
-            protected = self.shadow_targets | {(layer_idx, self.resident[layer_idx, slot]) for slot, _ in loads}
+            previous = self._layer_shadows.get(layer_idx, OrderedDict())
+            shadows = previous.copy()
+            free = list(self.shadow_free.get(layer_idx, ()))
+            protected = {eid for idx, eid in self.shadow_targets if idx == layer_idx}
+            protected.update(self.resident[layer_idx, slot] for slot, _ in loads)
             plan = []
             for slot, eid in loads:
                 # Resolve every source against committed ownership BEFORE
                 # submitting anything. Resident-to-resident moves are invalid.
                 source = self.host[layer_idx, eid]
                 victim = self.resident[layer_idx, slot]
-                backup = shadows.pop((layer_idx, victim), None)
+                backup = shadows.pop(victim, None)
                 if backup is not None:
                     # Its earlier D2H, if pending, precedes this H2D on the
                     # same stream. Promote the victim copy; retain the source
                     # as the incoming resident's shadow, exchanging ownership.
                     plan.append(ExclusiveSwap(slot, eid, victim, source, backup, False))
-                    shadows[layer_idx, eid] = source
+                    shadows[eid] = source
                 else:
                     plan.append(ExclusiveSwap(slot, eid, victim, source, spare))
-                    replacement = self._take_shadow_buffer(layout, shadows, free, protected)
+                    replacement = self._take_shadow_buffer(shadows, free, protected)
                     if replacement is not None:
-                        shadows[layer_idx, eid] = source
+                        shadows[eid] = source
                         spare = replacement
                     else:
                         spare = source
@@ -229,12 +243,14 @@ class ExclusiveExpertPool:
             self.shadow_stats["reactive_d2h"] += len(plan) - len(hits)
             self.shadow_stats["reactive_bytes"] += sum(
                 t.untyped_storage().nbytes() for step in plan if step.download for t in step.destination.values())
-            self.shadow_stats["retained"] += sum((layer_idx, step.incoming) in shadows for step in plan)
+            self.shadow_stats["retained"] += sum(step.incoming in shadows for step in plan)
             self.shadow_stats["saved_bytes"] += sum(
                 t.untyped_storage().nbytes() for step in hits for t in step.destination.values())
-            consumed = {(layer_idx, step.victim) for step in plan}
-            self.shadow_stats["evicted"] += len(set(self.shadows) - set(shadows) - consumed)
-            self.shadows, self.shadow_free = shadows, free
+            consumed = {step.victim for step in plan}
+            self.shadow_stats["evicted"] += len(set(previous) - set(shadows) - consumed)
+            if self.shadow_experts_per_layer:
+                self._layer_shadows[layer_idx] = shadows
+                self.shadow_free[layer_idx] = free
             self.shadow_targets = {key for key in self.shadow_targets if key[0] != layer_idx}
             return [step.victim for step in plan]
 

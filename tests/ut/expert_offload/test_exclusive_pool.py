@@ -379,15 +379,18 @@ class ExclusivePoolTests(unittest.TestCase):
         self.assertEqual(config_type({}).exclusive_load_pool_size_mb, 1024)
         self.assertFalse(config_type({}).exclusive_host_prefetch_enabled)
         self.assertFalse(config_type({}).exclusive_host_prefetch_d2h)
+        self.assertEqual(config_type({}).exclusive_host_cache_experts_per_layer, 2)
         self.assertEqual(config_type({}).exclusive_host_prefetch_num, 2)
         self.assertEqual(config_type({}).exclusive_host_prefetch_tokens, 1)
         valid = {"expert_offload": True, "exclusive_expert_storage": True}
         self.assertTrue(config_type(valid).prefill_delta_load)
         host_config = config_type(valid | {"exclusive_host_prefetch_enabled": True,
                                           "exclusive_host_prefetch_d2h": True,
-                                          "exclusive_host_cache_size_mb": 512})
-        self.assertEqual(host_config.exclusive_host_cache_size_mb, 512)
+                                          "exclusive_host_cache_experts_per_layer": 3})
+        self.assertEqual(host_config.exclusive_host_cache_experts_per_layer, 3)
         self.assertFalse(host_config.expert_prefetch_enabled)
+        with self.assertRaisesRegex(ValueError, "Config has no attribute"):
+            config_type(valid | {"exclusive_host_cache_size_mb": 1024})
         independent = config_type(valid | {"exclusive_host_prefetch_enabled": True,
                                            "exclusive_host_prefetch_num": 3,
                                            "exclusive_host_prefetch_tokens": 4,
@@ -408,7 +411,7 @@ class ExclusivePoolTests(unittest.TestCase):
                     config_type(valid | {key: value})
         for invalid in ({"exclusive_host_prefetch_enabled": True, "exclusive_expert_storage": False},
                         {"exclusive_host_prefetch_d2h": True},
-                        *({"exclusive_host_cache_size_mb": size} for size in (0, -1, True, "1024", 1.5))):
+                        *({"exclusive_host_cache_experts_per_layer": size} for size in (0, -1, True, "2", 1.5, None))):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 config_type(valid | invalid)
         for key in ("exclusive_host_prefetch_enabled", "exclusive_host_prefetch_d2h"):

@@ -12,6 +12,18 @@ from vllm_ascend.expert_offload.h2d_transfer import TorchCopyH2DTransport
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 
+@pytest.fixture
+def subscribed_npu_stream():
+    torch.npu.set_device(0)
+    stream = torch_npu.npu.Stream()
+    torch_npu.npu._subscribe_report(stream)
+    try:
+        yield stream
+    finally:
+        stream.synchronize()
+        torch_npu.npu._unsubscribe_report(stream)
+
+
 def test_mxfp4_finalization_preserves_real_nz_slots(monkeypatch):
     """Check the installed torch_npu format representation without a checkpoint."""
     torch.npu.set_device(0)
@@ -46,8 +58,9 @@ def test_mxfp4_finalization_preserves_real_nz_slots(monkeypatch):
 
 
 @pytest.mark.parametrize("capture", [False, True])
-@pytest.mark.parametrize("shadow_mode", ["off", "retain", "early"])
-def test_exclusive_swap_repeated_routes(capture, shadow_mode):
+@pytest.mark.parametrize("shadow_mode,cache_experts", [("off", 0), ("retain", 1), ("retain", 2),
+                                                      ("early", 1), ("early", 2)])
+def test_exclusive_swap_repeated_routes(capture, shadow_mode, cache_experts, subscribed_npu_stream):
     torch.npu.set_device(0)
     manager = ExpertOffloadManager.__new__(ExpertOffloadManager)
     manager.offload_config = SimpleNamespace(shard_per_rank=False, exclusive_host_prefetch_d2h=shadow_mode == "early",
@@ -75,7 +88,7 @@ def test_exclusive_swap_repeated_routes(capture, shadow_mode):
                                          for name, t in template.items()})
     if shadow_mode != "off":
         manager._exclusive_pool.configure_shadow_cache(
-            2 * len(fields) * 1024,
+            cache_experts,
             lambda template: {name: torch.empty_like(t, pin_memory=True) for name, t in template.items()},
         )
     manager.moe_layers = [layer]
@@ -108,11 +121,10 @@ def test_exclusive_swap_repeated_routes(capture, shadow_mode):
         except BaseException as error:
             errors.append(error)
 
-    stream = torch_npu.npu.Stream()
-    torch_npu.npu._subscribe_report(stream)
+    stream = subscribed_npu_stream
 
     def record():
-        if shadow_mode != "off":
+        if shadow_mode == "early":
             predicted_h.copy_(predicted, non_blocking=capture)
             if capture:
                 torch_npu.npu._launch_host_func(stream, backup, None)
@@ -157,3 +169,6 @@ def test_exclusive_swap_repeated_routes(capture, shadow_mode):
         assert addresses == [value.data_ptr() for value in weights]
     if shadow_mode != "off":
         assert manager._exclusive_pool.shadow_stats["cache_hits"] > 0
+    if shadow_mode == "retain":
+        assert manager._exclusive_pool.shadow_stats["predictions"] == 0
+        assert manager._exclusive_pool.shadow_stats["backup_d2h"] == 0

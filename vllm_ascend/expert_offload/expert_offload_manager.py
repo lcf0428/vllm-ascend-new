@@ -18,7 +18,7 @@ from vllm.logger import logger
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.expert_offload.cpu_prefetch_diagnostics import (
-    CpuPrefetchTrace, Phase as CpuPrefetchPhase,
+    CpuPrefetchTrace, NullCpuPrefetchTrace, Phase as CpuPrefetchPhase,
 )
 from vllm_ascend.expert_offload.decode_stats import get_decode_stats
 from vllm_ascend.expert_offload.expert_predictor import maybe_create_driver
@@ -360,10 +360,19 @@ class ExpertOffloadManager:
         self._device_prefetch_init_ready = None
         self._cpu_prefetch_dispatcher = None
         self._cpu_prefetch_dma_stream = None
-        self._prefetch_trace = CpuPrefetchTrace(
-            library_path="/mnt/sdc/y50063808/cpu_dma_dispatch_20261025/libcpu_prefetch_diag.so",
-            output_root="/mnt/sdc/y50063808/cpu_dma_dispatch_20261025",
-        )
+        diag_library_path = "/mnt/sdc/y50063808/cpu_dma_dispatch_20261025/libcpu_prefetch_diag.so"
+        if os.path.isfile(diag_library_path):
+            self._prefetch_trace = CpuPrefetchTrace(
+                library_path=diag_library_path,
+                output_root="/mnt/sdc/y50063808/cpu_dma_dispatch_20261025",
+            )
+        else:
+            logger.warning(
+                "[PREFETCH-CPU-DIAG] native library not found: %s; "
+                "using no-op diagnostics",
+                diag_library_path,
+            )
+            self._prefetch_trace = NullCpuPrefetchTrace()
         # NPU copy of gate weights for graph-capturable on-device prediction
         # (predict_next_layer_experts_npu). Kept in fp32.
         self._gate_weights_npu: list[torch.Tensor | None] = []
@@ -1043,15 +1052,7 @@ class ExpertOffloadManager:
         t_hot = time.perf_counter()
         self.create_prefill_pool()
         t6 = time.perf_counter()
-        if self.offload_config.exclusive_host_prefetch_enabled:
-            self.register_gate_weights(model)
-            # Separate pinned prediction buffers: never reuse the reactive
-            # route/map staging buffers while another callback consumes them.
-            for idx in range(1, num_moe_layers):
-                self._exclusive_prediction_buffers[idx] = (
-                    torch.empty((self.offload_threshold, self.topk), dtype=torch.int32, pin_memory=True),
-                    torch.empty((self.offload_threshold, self.topk), dtype=torch.float32, pin_memory=True),
-                )
+        self._init_exclusive_host_prefetch(model, num_moe_layers)
         if self.offload_config.expert_prefetch_enabled:
             self.register_gate_weights(model)
             # Pinned staging buffer for graph-mode prefetch: trigger_next_
@@ -1193,10 +1194,11 @@ class ExpertOffloadManager:
             for values in fields.values():
                 values[:] = [None] * len(values)
         if self.offload_config.exclusive_host_prefetch_enabled:
-            pool.configure_shadow_cache(self.offload_config.exclusive_host_cache_size_mb * 1024 * 1024,
+            pool.configure_shadow_cache(self.offload_config.exclusive_host_cache_experts_per_layer,
                                         allocate_spare)
-            logger.info("[EXCLUSIVE-HOST-PREFETCH] cache_bytes=%d early_d2h=%s",
-                        pool.shadow_capacity_bytes, self.offload_config.exclusive_host_prefetch_d2h)
+            logger.info("[EXCLUSIVE-HOST-PREFETCH] experts_per_layer=%d layers=%d cache_bytes=%d early_d2h=%s",
+                        pool.shadow_experts_per_layer, len(pool.layouts), pool.shadow_capacity_bytes,
+                        self.offload_config.exclusive_host_prefetch_d2h)
         self._exclusive_pool = pool
         host_bytes = self._cpu_tensor_storage_bytes((pool.host, pool.spares, pool.shadow_free))
         logger.info("[EXPERT-EXCLUSIVE] host_bytes=%d exchange_layouts=%d "
@@ -4638,7 +4640,22 @@ class ExpertOffloadManager:
                     )
             self._synchronize_h2d()
 
+    def _init_exclusive_host_prefetch(self, model, num_moe_layers):
+        # Cache-only mode retains reactive H2D sources. It needs neither gate
+        # clones nor route staging buffers, prediction kernels or callbacks.
+        if not (self.offload_config.exclusive_host_prefetch_enabled
+                and self.offload_config.exclusive_host_prefetch_d2h):
+            return
+        self.register_gate_weights(model)
+        for idx in range(1, num_moe_layers):
+            self._exclusive_prediction_buffers[idx] = (
+                torch.empty((self.offload_threshold, self.topk), dtype=torch.int32, pin_memory=True),
+                torch.empty((self.offload_threshold, self.topk), dtype=torch.float32, pin_memory=True),
+            )
+
     def _trigger_exclusive_host_prefetch(self, layer, hidden_states):
+        if not self.offload_config.exclusive_host_prefetch_d2h:
+            return
         if (hidden_states is None or self._skip_prefill or self._exclusive_pool is None
                 or hidden_states.shape[0] > self.offload_threshold):
             return
@@ -4690,6 +4707,8 @@ class ExpertOffloadManager:
                 if eid not in scores][:len(predicted_misses)]
 
     def _exclusive_host_prefetch(self, args):
+        if not self.offload_config.exclusive_host_prefetch_d2h:
+            return
         layer_idx, ids_h, weights_h = args
         pool = self._exclusive_pool
         layer = self.moe_layers[layer_idx]
@@ -4849,7 +4868,8 @@ class ExpertOffloadManager:
         inside _dispatch_prefetch.
         """
         if getattr(self.offload_config, "exclusive_host_prefetch_enabled", False):
-            self._trigger_exclusive_host_prefetch(layer, hidden_states)
+            if self.offload_config.exclusive_host_prefetch_d2h:
+                self._trigger_exclusive_host_prefetch(layer, hidden_states)
             return
         if not self.offload_config.expert_prefetch_enabled:
             return

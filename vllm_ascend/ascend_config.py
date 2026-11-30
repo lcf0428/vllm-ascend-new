@@ -1977,7 +1977,8 @@ class ExpertOffloadConfig:
         # Independent of expert_prefetch_num/tokens used by NPU prefetch.
         "exclusive_host_prefetch_num": 2,
         "exclusive_host_prefetch_tokens": 1,
-        "exclusive_host_cache_size_mb": 1024,
+        # Fixed pinned Host backup slots per MoE layer, allocated before capture.
+        "exclusive_host_cache_experts_per_layer": 2,
         "exclusive_host_prefetch_d2h": False,
         "num_device_experts": 32,
         "num_device_layers": 2,
@@ -2062,9 +2063,9 @@ class ExpertOffloadConfig:
                 raise TypeError(f"{key} must be a positive integer")
             if self.config[key] <= 0:
                 raise ValueError(f"{key} must be a positive integer")
-        cache_mb = self.config["exclusive_host_cache_size_mb"]
-        if type(cache_mb) is not int or cache_mb <= 0:
-            raise ValueError("exclusive_host_cache_size_mb must be a positive integer (MiB)")
+        cache_experts = self.config["exclusive_host_cache_experts_per_layer"]
+        if type(cache_experts) is not int or cache_experts <= 0:
+            raise ValueError("exclusive_host_cache_experts_per_layer must be a positive integer")
         if host_prefetch and not exclusive:
             raise ValueError("exclusive_host_prefetch_enabled requires exclusive_expert_storage=True")
         if early_d2h and not host_prefetch:

@@ -23,7 +23,8 @@ class HostPrefetchTests(unittest.TestCase):
                                 [0, 1, 2] + [-1] * 5, allocate_spare=lambda template: bundle(0))
             for slot in range(3):
                 self.device[layer, slot] = bundle(slot)
-        self.pool.configure_shadow_cache(48, lambda template: bundle(0))
+        self.cache_experts = 2
+        self.pool.configure_shadow_cache(self.cache_experts, lambda template: bundle(0))
         self.queue = []
         self.submissions = []
         self.addresses = self.allocations()
@@ -65,7 +66,12 @@ class HostPrefetchTests(unittest.TestCase):
     def check(self):
         self.assertEqual(self.allocations(), self.addresses)
         self.assertEqual(len(self.pool.host), 10)
-        self.assertEqual(len(self.pool.shadows) + sum(map(len, self.pool.shadow_free.values())), 2)
+        self.assertEqual(
+            len(self.pool.shadows) + sum(map(len, self.pool.shadow_free.values())), 2 * self.cache_experts
+        )
+        for layer in range(2):
+            retained = sum(idx == layer for idx, _ in self.pool.shadows)
+            self.assertEqual(retained + len(self.pool.shadow_free[layer]), self.cache_experts)
         for key, b in list(self.pool.host.items()) + list(self.pool.shadows.items()):
             for name, tensor in b.items():
                 self.assertEqual(tensor.value, bundle(key[1])[name].value)
@@ -144,23 +150,73 @@ class HostPrefetchTests(unittest.TestCase):
         self.assertFalse(self.pool.shadows)
         self.check()
 
-    def test_budget_too_small_is_rejected(self):
-        pool = ExclusiveExpertPool()
-        pool.add_layer(0, [bundle(i) for i in range(3)], [0, -1, -1])
-        with self.assertRaisesRegex(ValueError, "one expert"):
-            pool.configure_shadow_cache(23, lambda template: bundle(0))
+    def test_invalid_expert_counts_are_rejected(self):
+        for count in (0, -1, True, False, "2", 1.5, None):
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "positive integer"):
+                ExclusiveExpertPool().configure_shadow_cache(count, lambda template: bundle(0))
 
-    def test_mixed_layout_cache_allocation_stays_within_global_budget(self):
+    def test_empty_expert_bundles_are_rejected_before_allocating(self):
+        pool = ExclusiveExpertPool()
+        pool.add_layer(0, [bundle(i, 0) for i in range(3)], [0, -1, -1])
+        allocate = Mock()
+        with self.assertRaisesRegex(ValueError, "nonempty expert bundles"):
+            pool.configure_shadow_cache(2, allocate)
+        allocate.assert_not_called()
+        self.assertEqual(pool.shadow_capacity_bytes, 0)
+
+    def test_mixed_layouts_reserve_the_same_expert_count_per_layer(self):
         pool = ExclusiveExpertPool()
         for layer, size in ((0, 4), (1, 8)):
             pool.add_layer(layer, [bundle(i, size) for i in range(4)], [0, -1, -1, -1])
-        pool.configure_shadow_cache(73, lambda template: bundle(0, template["w13"].nbytes()))
-        self.assertEqual(pool.shadow_capacity_bytes, 72)
-        self.assertEqual([len(values) for values in pool.shadow_free.values()], [1, 1])
+        pool.configure_shadow_cache(2, lambda template: bundle(0, template["w13"].nbytes()))
+        self.assertEqual(pool.shadow_experts_per_layer, 2)
+        self.assertEqual(pool.shadow_capacity_bytes, 144)
+        self.assertEqual({idx: len(values) for idx, values in pool.shadow_free.items()}, {0: 2, 1: 2})
         pool.prefetch_backups(0, [0], True, lambda plan: plan, lambda tasks: None)
         pool.prefetch_backups(1, [0], True, lambda plan: plan, lambda tasks: None)
         self.assertEqual(pool.shadows[0, 0]["w13"].nbytes(), 4)
         self.assertEqual(pool.shadows[1, 0]["w13"].nbytes(), 8)
+
+    def test_full_layer_cannot_borrow_another_layers_free_slots(self):
+        self.swap(1, [(0, 3), (1, 4), (2, 5)])
+        self.assertEqual(set(self.pool.shadows), {(1, 4), (1, 5)})
+        self.assertEqual(len(self.pool.shadow_free[0]), 2)
+        self.assertEqual(len(self.pool.shadow_free[1]), 0)
+        self.check()
+
+    def test_other_layer_churn_preserves_reserved_copies_and_later_hits(self):
+        self.swap(0, [(0, 3), (1, 4)])
+        protected = {key: value for key, value in self.pool.shadows.items() if key[0] == 0}
+        self.swap(1, [(0, 3), (1, 4), (2, 5)])
+        self.assertEqual({key: value for key, value in self.pool.shadows.items() if key[0] == 0}, protected)
+        self.submissions.clear()
+        self.swap(0, [(0, 5), (1, 6)])
+        self.assertEqual(self.submissions, ["h2d"] * 12)
+        self.check()
+
+    def test_small_and_oversized_per_layer_counts_preserve_fixed_allocations(self):
+        for count in (1, 4):
+            with self.subTest(count=count):
+                self.pool = ExclusiveExpertPool()
+                self.device = {}
+                for layer in range(2):
+                    self.pool.add_layer(layer, [None] * 3 + [bundle(i) for i in range(3, 8)],
+                                        [0, 1, 2] + [-1] * 5, allocate_spare=lambda template: bundle(0))
+                    for slot in range(3):
+                        self.device[layer, slot] = bundle(slot)
+                self.cache_experts = count
+                self.pool.configure_shadow_cache(count, lambda template: bundle(0))
+                self.addresses = self.allocations()
+                for layer in (0, 1) * 10:
+                    cold = [eid for idx, eid in self.pool.host if idx == layer]
+                    self.swap(layer, list(enumerate(cold[:3])))
+                    self.check()
+
+    def test_cache_configuration_is_fixed_before_runtime(self):
+        with self.assertRaisesRegex(RuntimeError, "already configured"):
+            self.pool.configure_shadow_cache(1, lambda template: bundle(0))
+        with self.assertRaisesRegex(RuntimeError, "Cannot add layers"):
+            self.pool.add_layer(2, [bundle(i) for i in range(4)], [0, -1, -1, -1])
 
     def test_cached_swap_failure_keeps_committed_cache_and_ownership(self):
         self.backup(0, [0])
@@ -256,6 +312,42 @@ class HostPrefetchTests(unittest.TestCase):
         manager._synchronize_h2d.assert_not_called()
         self.assertEqual(self.pool.resident, original)
 
+    def test_cache_only_never_initializes_prediction_resources(self):
+        torch = Mock()
+        manager = SimpleNamespace(
+            offload_config=SimpleNamespace(exclusive_host_prefetch_enabled=True, exclusive_host_prefetch_d2h=False),
+            register_gate_weights=Mock(), _exclusive_prediction_buffers={})
+        method("_init_exclusive_host_prefetch", torch=torch)(manager, object(), 3)
+        manager.register_gate_weights.assert_not_called()
+        torch.empty.assert_not_called()
+        self.assertEqual(manager._exclusive_prediction_buffers, {})
+
+    def test_early_backup_initializes_per_target_prediction_buffers(self):
+        torch = Mock()
+        manager = SimpleNamespace(
+            offload_config=SimpleNamespace(exclusive_host_prefetch_enabled=True, exclusive_host_prefetch_d2h=True),
+            register_gate_weights=Mock(), _exclusive_prediction_buffers={}, offload_threshold=4, topk=2)
+        model = object()
+        method("_init_exclusive_host_prefetch", torch=torch)(manager, model, 3)
+        manager.register_gate_weights.assert_called_once_with(model)
+        self.assertEqual(set(manager._exclusive_prediction_buffers), {1, 2})
+        self.assertEqual(torch.empty.call_count, 4)
+
+    def test_cache_only_skips_prediction_staging_and_callbacks_in_eager_and_graph(self):
+        for capture in (False, True):
+            with self.subTest(capture=capture):
+                manager = SimpleNamespace(offload_config=SimpleNamespace(
+                    exclusive_host_prefetch_enabled=True, exclusive_host_prefetch_d2h=False),
+                    _trigger_exclusive_host_prefetch=Mock())
+                method("trigger_next_layer_prefetch")(manager, object(), object())
+                manager._trigger_exclusive_host_prefetch.assert_not_called()
+                torch, npu = Mock(), Mock()
+                method("_trigger_exclusive_host_prefetch", torch=torch, torch_npu=npu,
+                       _EXTRA_CTX=SimpleNamespace(capturing=capture))(manager, object(), object())
+                method("_exclusive_host_prefetch")(manager, object())
+                self.assertEqual(torch.mock_calls, [])
+                self.assertEqual(npu.mock_calls, [])
+
     def test_graph_prediction_stages_dedicated_buffers_before_callback(self):
         stream, layer = object(), object()
         ids, weights = MagicMock(), MagicMock()
@@ -265,7 +357,8 @@ class HostPrefetchTests(unittest.TestCase):
         subscribed = set()
         manager = SimpleNamespace(
             _skip_prefill=False, _exclusive_pool=self.pool, offload_threshold=4, moe_layers=[layer, object()],
-            offload_config=SimpleNamespace(exclusive_host_prefetch_tokens=2), prefetch_tokens=1,
+            offload_config=SimpleNamespace(exclusive_host_prefetch_tokens=2, exclusive_host_prefetch_d2h=True),
+            prefetch_tokens=1,
             _exclusive_prediction_buffers={1: (ids_buffer, weights_buffer)},
             predict_next_layer_experts_npu=Mock(return_value=(weights, ids)),
             _exclusive_host_prefetch_callback=Mock(), _exclusive_host_prefetch=Mock())
