@@ -24,7 +24,8 @@ dtypes match. Existing expert-offload restrictions still apply.
 
 ## Ownership and exchange
 
-For each layer with E experts and K occupied device slots, Host retains E-K
+Without optional buffers, each layer with E experts and K occupied device
+slots retains E-K
 expert bundles. One additional Host bundle per distinct layout is shared
 across layers as a rotating spare. A bundle includes w13, w2, and all stored
 scales, offsets and scale biases. Device parameter addresses remain fixed.
@@ -32,8 +33,8 @@ scales, offsets and scale biases. Device parameter addresses remain fixed.
 Each layer's misses form one transaction. It prepares all descriptors, submits
 ordered D2H(victim -> spare), H2D(incoming -> device slot) pairs on the same
 load stream, refreshes derived scales, and waits once before committing
-ownership. The incoming Host bundle becomes the next spare. There is no NPU
-staging and no extra Host-to-Host copy in decode.
+ownership. The incoming Host bundle becomes the next spare. There is no additional NPU weight staging allocation and no extra
+Host-to-Host copy in decode. Optional NPU prefetch borrows existing slots.
 Slot buffers are allocated before graph capture. Runtime descriptors resolve
 the current Host owner; cached descriptors never retain old expert addresses.
 
@@ -159,6 +160,133 @@ also log periodically using `cache_stats_log_interval`:
 Compare disabled, cache-only and early-backup modes with identical routing
 workloads, per-layer expert counts, TPOT and profiler overlap. Early backup hides
 latency only when independent computation overlaps it and can increase total D2H.
+
+## Dynamic per-layer NPU prefetch buffers
+
+To overlap next-layer H2D with current-layer computation, set:
+
+```json
+{
+  "exclusive_expert_storage": true,
+  "exclusive_host_prefetch_enabled": true,
+  "exclusive_host_prefetch_d2h": false,
+  "exclusive_npu_buffer_ratio": 0.125,
+  "expert_prefetch_enabled": false
+}
+```
+
+The ratio is a finite number in [0, 1), default 0. Each layer keeps all
+K_i physical slots and has a buffer upper bound B_i = floor(K_i * ratio).
+After actual routing G_i is known, its buffer budget is
+min(B_i, max(0, K_i - |G_i|)). For K=32 and ratio=0.125 the maximum is four;
+30 required experts leave at most two buffers, and 32 leave zero. Actual demand
+can consume every slot. Neither num_device_experts nor offload_threshold changes.
+
+Slots now have explicit resident, empty-buffer, or speculative-buffer roles.
+The lifecycle has two separate phases:
+
+1. After the current layer's real routing and reactive loads, retire only
+   residents absent from that routing. A valid Host backup avoids copying;
+   otherwise submit D2H into fixed Host spill space. This maintenance returns
+   without a completion wait, allowing D2H to overlap the current layer's GMM.
+   The callback removes retired experts from the mapping before its upload.
+2. Prediction uploads Host experts ONLY into empty buffers. It does not evict
+   residents and never submits D2H. If no buffers are available, skip prefetch.
+   Host sources remain owned and valid until the target's actual routing.
+
+A hit becomes a compute resident in the same physical slot and releases its
+Host source as spill space. A wrong prediction is discarded using its retained
+Host source, without D2H. DMA lifetime remains tracked after a role is discarded.
+The first prediction may have no buffers: initial residents are not forcibly
+removed until actual demand is known. Empty slots are also available to reactive
+misses before any occupied resident is selected as a victim.
+
+No extra NPU weight allocation or D2D promotion is needed. Before capture,
+reserve B_i additional pinned Host expert bundles per layer, independently of
+the optional Host shadow cache. These fixed spill allocations let unique NPU
+weights survive after slots become empty; there are no runtime weight allocations.
+The Host budget is the original E_i-K_i bundles, plus B_i spill bundles, optional
+Host-cache bundles, and the existing rotating spare per layout. Actual Host
+ownership rotates between those allocations. Startup logs spill_host_bytes and
+includes it in host_bytes. Prediction gate copies and small route buffers are
+additional ancillary allocations.
+
+All directions currently select the SAME load_stream. Directional submissions
+use ExclusiveTransferQueue slot/Host leases and completion fences. A lease tracks
+reads as well as writes, so a reused Host source cannot be overwritten by D2H
+until H2D finishes, and an empty slot cannot be overwritten until its refill D2H
+read finishes. H2D completion includes derived scale refreshes. Logical empty
+state is not a claim that DMA has finished: the dependency fences gate reuse.
+
+The direction selection boundary is _exclusive_transfer_stream(direction).
+The dependency adapter emits wait_event when producer/consumer streams differ;
+the current single-stream path needs no extra cross-stream waits. Completion,
+Prefill transitions and shutdown drain both directional selections before
+retiring ownership leases. This prepares the storage lifecycle for separate
+H2D/D2H streams; this version does not expose a two-stream configuration.
+Reactive occupied-slot exchanges still preserve D2H -> H2D ordering per expert
+because the rotating Host spare can reuse the preceding H2D source.
+
+Prediction runs before current-layer GMM with the existing
+exclusive_host_prefetch_num/tokens candidate limits. It is independent of
+exclusive_host_prefetch_d2h. Setting that flag to false disables optional early
+Host backups; necessary empty-buffer maintenance and reactive evictions may
+still perform D2H. Host early-backup mode shares prediction and uses the same
+transfer leases. Cache-only, early-backup, and Host-cache-disabled modes remain
+supported. Ratio zero preserves the previous behavior and allocates no spill
+or NPU prediction resources. Existing exclusive-storage restrictions still apply.
+
+The predictor never writes device log2phy. Actual routing validates the prior
+published snapshot and rebases against pool ownership before the existing mapping
+upload. All-hit computation only joins pending H2D when it needs those slots.
+Prefill drains pending H2D AND refill/backup D2H before reading payloads.
+Submission/completion failures poison the pool and stop the worker.
+
+[EXCLUSIVE-NPU-BUFFER] reports per-layer limits, active speculative entries,
+empty slots, and pending_d2h (tracked slot reads awaiting retirement, not a live
+hardware query). Counters accumulate across all layers of this worker:
+
+- predictions: target-layer prediction attempts, including empty plans.
+- prefetched / h2d_bytes: submitted speculative H2D experts / payload bytes.
+- hits / reclaimed: promoted / discarded predictions on the next real routing.
+- zero_capacity: actual-demand windows leaving a zero buffer budget.
+- prefetch_d2h: retained for log compatibility; always zero in this implementation.
+- refill_batches / refill_d2h / refill_cached: maintenance batches, experts
+  downloaded, and experts retired using existing Host backups.
+- d2h_bytes: maintenance D2H payload, excluding reactive and early-backup D2H
+  accounted in the Host-cache counters.
+
+A larger ratio lowers ordinary resident-cache capacity while buffers are reserved,
+and may cause more transfers. Compare TPOT and DMA overlap as well as prediction
+hit rate; these counters alone do not establish a speedup.
+
+Dependency-free delayed-DMA and full-capacity regressions:
+
+```bash
+python tests/ut/expert_offload/test_exclusive_npu_buffer.py -v
+```
+
+Small NPU eager/ACL-graph regressions without a checkpoint, parameterized
+over early Host backups enabled/disabled:
+
+```bash
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/test_exclusive_npu_buffer_graph.py
+```
+
+If model-download test dependencies such as modelscope are unavailable,
+run the same small hardware cases directly without the broad E2E conftest:
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 python - <<'PYTEST'
+import runpy
+cases = runpy.run_path(
+    "tests/e2e/nightly/single_node/ops/singlecard_ops/test_exclusive_npu_buffer_graph.py")
+for early_d2h in (False, True):
+    for capture in (False, True):
+        cases["test_dynamic_npu_buffers_reclaim_full_capacity"](capture, early_d2h)
+print("All four NPU cases passed")
+PYTEST
+```
 
 ## Optional parallel checkpoint loading
 

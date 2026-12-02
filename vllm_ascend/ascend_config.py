@@ -1980,6 +1980,10 @@ class ExpertOffloadConfig:
         # Fixed pinned Host backup slots per MoE layer, allocated before capture.
         "exclusive_host_cache_experts_per_layer": 2,
         "exclusive_host_prefetch_d2h": False,
+        # Maximum fraction of each layer's existing slots borrowed for NPU
+        # prefetch. Actual demand reclaims them; no extra weight allocation or
+        # reduction of num_device_experts/offload_threshold. Zero disables it.
+        "exclusive_npu_buffer_ratio": 0.0,
         "num_device_experts": 32,
         "num_device_layers": 2,
         "expert_map_path": None,
@@ -2070,6 +2074,13 @@ class ExpertOffloadConfig:
             raise ValueError("exclusive_host_prefetch_enabled requires exclusive_expert_storage=True")
         if early_d2h and not host_prefetch:
             raise ValueError("exclusive_host_prefetch_d2h requires exclusive_host_prefetch_enabled=True")
+        npu_ratio = self.config["exclusive_npu_buffer_ratio"]
+        if isinstance(npu_ratio, bool) or not isinstance(npu_ratio, (int, float)):
+            raise TypeError("exclusive_npu_buffer_ratio must be a number in [0, 1)")
+        if not 0 <= npu_ratio < 1:
+            raise ValueError("exclusive_npu_buffer_ratio must be finite and in [0, 1)")
+        if npu_ratio and not exclusive:
+            raise ValueError("exclusive_npu_buffer_ratio requires exclusive_expert_storage=True")
         load_pool = self.config["exclusive_load_pool_enabled"]
         if not isinstance(load_pool, bool):
             raise TypeError("exclusive_load_pool_enabled must be a boolean")

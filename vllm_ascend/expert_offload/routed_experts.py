@@ -185,10 +185,13 @@ def apply_offloaded_experts(layer, hidden_states, topk_weights, topk_ids, router
         and mgr._prefill_initialized
         and (layer.enable_multi_card or not mgr._skip_prefill)
     )
-    if (not use_prefill and getattr(mgr.offload_config, "exclusive_host_prefetch_enabled", False)
-            and mgr.offload_config.exclusive_host_prefetch_d2h):
-        # Submit the Host backup callback before current-layer GMM so its
-        # asynchronous D2H on load_stream can overlap that computation.
+    exclusive_prediction = (
+        getattr(mgr.offload_config, "exclusive_host_prefetch_enabled", False)
+        and mgr.offload_config.exclusive_host_prefetch_d2h
+    ) or getattr(mgr.offload_config, "exclusive_npu_buffer_ratio", 0) > 0
+    if not use_prefill and exclusive_prediction:
+        # Submit bounded NPU prefetch / optional Host backups before GMM so
+        # their DMA on the shared load_stream overlaps current computation.
         mgr.trigger_next_layer_prefetch(layer, hidden_states)
         prefetch_staged = True
     if counter_sample is not None:

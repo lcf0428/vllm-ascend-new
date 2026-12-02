@@ -379,11 +379,24 @@ class ExclusivePoolTests(unittest.TestCase):
         self.assertEqual(config_type({}).exclusive_load_pool_size_mb, 1024)
         self.assertFalse(config_type({}).exclusive_host_prefetch_enabled)
         self.assertFalse(config_type({}).exclusive_host_prefetch_d2h)
+        self.assertEqual(config_type({}).exclusive_npu_buffer_ratio, 0.0)
         self.assertEqual(config_type({}).exclusive_host_cache_experts_per_layer, 2)
         self.assertEqual(config_type({}).exclusive_host_prefetch_num, 2)
         self.assertEqual(config_type({}).exclusive_host_prefetch_tokens, 1)
         valid = {"expert_offload": True, "exclusive_expert_storage": True}
         self.assertTrue(config_type(valid).prefill_delta_load)
+        dynamic = config_type(valid | {"exclusive_npu_buffer_ratio": 0.25, "num_device_experts": [4, 8]})
+        self.assertEqual(dynamic.num_device_experts, [4, 8])
+        self.assertEqual(dynamic.exclusive_npu_buffer_ratio, 0.25)
+        self.assertFalse(dynamic.expert_prefetch_enabled)
+        for value in (True, False, "0.1", None):
+            with self.subTest(ratio=value), self.assertRaises(TypeError):
+                config_type(valid | {"exclusive_npu_buffer_ratio": value})
+        for value in (-0.1, 1, 2, float("nan"), float("inf"), -float("inf")):
+            with self.subTest(ratio=value), self.assertRaises(ValueError):
+                config_type(valid | {"exclusive_npu_buffer_ratio": value})
+        with self.assertRaisesRegex(ValueError, "requires exclusive_expert_storage"):
+            config_type({"exclusive_npu_buffer_ratio": 0.1})
         host_config = config_type(valid | {"exclusive_host_prefetch_enabled": True,
                                           "exclusive_host_prefetch_d2h": True,
                                           "exclusive_host_cache_experts_per_layer": 3})

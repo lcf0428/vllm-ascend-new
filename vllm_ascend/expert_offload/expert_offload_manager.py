@@ -21,6 +21,7 @@ from vllm_ascend.expert_offload.cpu_prefetch_diagnostics import (
     CpuPrefetchTrace, NullCpuPrefetchTrace, Phase as CpuPrefetchPhase,
 )
 from vllm_ascend.expert_offload.decode_stats import get_decode_stats
+from vllm_ascend.expert_offload.exclusive_transfer import ExclusiveTransferFence, ExclusiveTransferQueue
 from vllm_ascend.expert_offload.expert_predictor import maybe_create_driver
 from vllm_ascend.expert_offload.h2d_transfer import (
     CopyDirection,
@@ -792,7 +793,8 @@ class ExpertOffloadManager:
         pool = getattr(self, "_exclusive_pool", None)
         if pool is not None:
             bundles = (list(pool.host.values()) + list(pool.spares.values()) + list(pool.shadows.values())
-                       + [b for buffers in pool.shadow_free.values() for b in buffers])
+                       + [b for buffers in pool.shadow_free.values() for b in buffers]
+                       + [b for buffers in pool.npu_host_free.values() for b in buffers])
             weights_bytes = self._cpu_tensor_storage_bytes(
                 [[bundle["w13"], bundle["w2"]] for bundle in bundles])
             quant_bytes = self._cpu_tensor_storage_bytes(
@@ -1199,16 +1201,92 @@ class ExpertOffloadManager:
             logger.info("[EXCLUSIVE-HOST-PREFETCH] experts_per_layer=%d layers=%d cache_bytes=%d early_d2h=%s",
                         pool.shadow_experts_per_layer, len(pool.layouts), pool.shadow_capacity_bytes,
                         self.offload_config.exclusive_host_prefetch_d2h)
+        ratio = self.offload_config.exclusive_npu_buffer_ratio
+        if ratio:
+            pool.configure_npu_buffers(ratio, allocate_spare)
+            logger.info("[EXCLUSIVE-NPU-BUFFER] ratio=%s per_layer_limits=%s "
+                        "dynamic=true extra_npu_weight_bytes=0 spill_host_bytes=%d offload_threshold=%d",
+                        ratio, pool.npu_buffer_limits, pool.npu_host_capacity_bytes, self.offload_threshold)
         self._exclusive_pool = pool
-        host_bytes = self._cpu_tensor_storage_bytes((pool.host, pool.spares, pool.shadow_free))
+        host_bytes = self._cpu_tensor_storage_bytes((pool.host, pool.spares, pool.shadow_free, pool.npu_host_free))
         logger.info("[EXPERT-EXCLUSIVE] host_bytes=%d exchange_layouts=%d "
                     "direct_placement=true conversion_batch_experts=1", host_bytes, len(pool.spares))
+
+    def _exclusive_transfer_stream(self, direction):
+        """Direction boundary for a future split; both currently use load_stream."""
+        return self.load_stream
+
+    def _submit_exclusive_transfer(self, direction, dependencies, operation):
+        stream = self._exclusive_transfer_stream(direction)
+        with torch_npu.npu.stream(stream):
+            for dependency in dependencies:
+                dependency.wait_on(stream)
+            operation()
+            event = torch_npu.npu.Event()
+            stream.record_event(event)
+        return ExclusiveTransferFence(stream, event)
+
+    def _enqueue_exclusive_npu_transfer(self, layer, layer_idx, direction, plan):
+        """One directional phase, with explicit slot/Host storage leases.
+
+        Dependencies include source reads: even a now-free Host allocation or
+        device slot cannot be overwritten before its previous DMA finishes.
+        H2D completion includes all derived scale updates.
+        """
+        plan = tuple(plan)
+        if not plan:
+            return None
+        queue = getattr(self, "_exclusive_transfers", None)
+        if queue is None:
+            queue = ExclusiveTransferQueue(self._submit_exclusive_transfer)
+            self._exclusive_transfers = queue
+        tasks, resources = [], []
+        for slot, eid, bundle in plan:
+            copies = self._build_expert_h2d_tasks(layer, layer_idx, eid, slot, host_bundle=bundle)
+            if direction == CopyDirection.D2H:
+                copies = [H2DCopyTask(t.destination, t.source, t.nbytes,
+                                      name="exclusive-refill-" + t.name, direction=CopyDirection.D2H)
+                          for t in copies]
+            tasks.extend(copies)
+            resources.extend((("slot", layer_idx, slot), ("host", id(bundle))))
+
+        def operation():
+            self._get_h2d_transport().copy_batch(tasks)
+            if direction == CopyDirection.H2D:
+                for slot, _, _ in plan:
+                    self._refresh_expert_fp32_scale(layer, slot)
+
+        return queue.enqueue(direction, resources, operation)
+
+    def _maintain_exclusive_npu_buffers(self, layer, layer_idx):
+        pool = self._exclusive_pool
+        with pool.lock:
+            count = max(0, pool.npu_buffer_capacity(layer_idx)
+                        - len(pool.npu_empty[layer_idx]) - len(pool.npu_buffers[layer_idx]))
+            count = min(count, len(pool.npu_host_free[layer_idx]))
+            owners = {slot: eid for (idx, slot), eid in pool.resident.items() if idx == layer_idx}
+            protected = pool.npu_last_needed[layer_idx]
+            if not count:
+                return []
+            if self.cache_policy is not None:
+                victims = self.cache_policy.choose_victims(layer_idx, owners, protected=protected, count=count)
+            else:
+                victims = [eid for slot, eid in sorted(owners.items(), reverse=True) if eid not in protected][:count]
+            return pool.maintain_npu_buffers(
+                layer_idx, victims, lambda plan: plan,
+                lambda plan: self._enqueue_exclusive_npu_transfer(layer, layer_idx, CopyDirection.D2H, plan),
+                self._synchronize_h2d,
+            )
 
     def _exclusive_swap(self, layer, layer_idx, slot, eid):
         self._exclusive_swap_batch(layer, layer_idx, [(slot, eid)])
 
-    def _exclusive_swap_batch(self, layer, layer_idx, loads):
+    def _exclusive_swap_batch(self, layer, layer_idx, loads, *, prefetch=False):
+        npu_buffers = any(self._exclusive_pool.npu_buffer_limits.values())
+
         def prepare(plan):
+            if npu_buffers:
+                return tuple(plan)
             tasks = []
             for step in plan:
                 if step.download:
@@ -1224,6 +1302,20 @@ class ExpertOffloadManager:
             return tasks, tuple(step.slot for step in plan)
 
         def enqueue(prepared):
+            if npu_buffers:
+                # Empty-buffer prefetch is one H2D phase. Reactive exchanges
+                # keep per-expert D2H -> H2D order for the rotating Host spare.
+                if all(step.victim < 0 for step in prepared):
+                    self._enqueue_exclusive_npu_transfer(layer, layer_idx, CopyDirection.H2D,
+                                                        [(step.slot, step.incoming, step.source) for step in prepared])
+                else:
+                    for step in prepared:
+                        if step.download:
+                            self._enqueue_exclusive_npu_transfer(layer, layer_idx, CopyDirection.D2H,
+                                                                [(step.slot, step.victim, step.destination)])
+                        self._enqueue_exclusive_npu_transfer(layer, layer_idx, CopyDirection.H2D,
+                                                            [(step.slot, step.incoming, step.source)])
+                return
             tasks, slots = prepared
             # Do not group by direction: the next D2H may reuse the previous
             # H2D source. copy_batch must preserve the complete field order.
@@ -1234,9 +1326,9 @@ class ExpertOffloadManager:
         # Explicitly select the same stream for both directions, scale kernels
         # and the completion barrier, including eager/hot-preload callers.
         with torch_npu.npu.stream(self.load_stream):
-            self._exclusive_pool.swap_batch(
-                layer_idx, loads, prepare, enqueue, self._synchronize_h2d
-            )
+            exchange = (self._exclusive_pool.prefetch_npu_batch if prefetch
+                        else self._exclusive_pool.swap_batch)
+            exchange(layer_idx, loads, prepare, enqueue, self._synchronize_h2d)
 
     def process_weights_after_loading(self):
         """Convert resident CPU expert buffers to the on-device weight format.
@@ -2132,6 +2224,12 @@ class ExpertOffloadManager:
         pool_slot = layer_idx % ndl
         ntotal = self.num_total_experts
         is_w8a8 = self._prefill_w13[pool_slot].dtype == torch.int8
+        exclusive = getattr(self, "_exclusive_pool", None)
+        npu_buffers = exclusive is not None and any(exclusive.npu_buffer_limits.values())
+        if npu_buffers and (exclusive.npu_pending_slots or exclusive.npu_pending_downloads):
+            # A phase transition may precede the target's reactive callback.
+            # Retire ordered ownership before Prefill reads Host/decode payloads.
+            self._synchronize_h2d()
 
         split = self.offload_config.prefill_split_gmm
         delta = self.offload_config.prefill_delta_load or split
@@ -2162,7 +2260,16 @@ class ExpertOffloadManager:
             # swaps when decode runs on this card); on a PD-split P node it
             # stays at the initial hot set.  One small synchronous D2H per
             # layer per forward, on the already-synchronizing load path.
-            residency = log2phy.detach().to("cpu", non_blocking=False)
+            if npu_buffers:
+                with exclusive.lock:
+                    values = [-1] * ntotal
+                    for (idx, slot), eid in exclusive.resident.items():
+                        if idx == layer_idx:
+                            values[eid] = slot
+                # The device map can still be the pre-prediction snapshot.
+                residency = torch.tensor(values, dtype=torch.int32, device="cpu")
+            else:
+                residency = log2phy.detach().to("cpu", non_blocking=False)
             self._prefill_residency_host[layer_idx] = residency
 
         if owner_hit:
@@ -3809,7 +3916,26 @@ class ExpertOffloadManager:
         retired = getattr(self, "_retired_expert_h2d_views", None)
         snapshot = tuple(retired) if retired else ()
         transport = self._get_h2d_transport()
-        transport.synchronize(selected)
+        pool = getattr(self, "_exclusive_pool", None)
+        streams = [selected]
+        if pool is not None and any(pool.npu_buffer_limits.values()) and selected is self.load_stream:
+            for direction in (CopyDirection.D2H, CopyDirection.H2D):
+                transfer_stream = self._exclusive_transfer_stream(direction)
+                if all(transfer_stream != queued for queued in streams):
+                    streams.append(transfer_stream)
+        try:
+            for transfer_stream in streams:
+                transport.synchronize(transfer_stream)
+        except BaseException:
+            if pool is not None and (pool.npu_pending_slots or pool.npu_pending_downloads):
+                with pool.lock:
+                    pool.failed = True
+            raise
+        if pool is not None and selected is self.load_stream:
+            pool.complete_npu_dma()
+            queue = getattr(self, "_exclusive_transfers", None)
+            if queue is not None:
+                queue.complete()
         if snapshot:
             # Reconfiguration is cold: retire old allocations only after all
             # weight-DMA streams that may still reference them drain.  The
@@ -3841,13 +3967,23 @@ class ExpertOffloadManager:
             candidates.clear()
             self._device_prefetch_graph_refs.clear()
         transport = getattr(self, "h2d_transport", None)
-        if transport is not None:
-            transport.synchronize(self.load_stream)
-            transport.close()
         pool = getattr(self, "_exclusive_pool", None)
+        if transport is not None:
+            if pool is not None and any(pool.npu_buffer_limits.values()):
+                self._synchronize_h2d()
+            else:
+                transport.synchronize(self.load_stream)
+            transport.close()
         if pool is not None and pool.shadow_capacity_bytes:
             logger.info("[EXCLUSIVE-HOST-CACHE] final capacity_bytes=%d counters=%s",
                         pool.shadow_capacity_bytes, pool.shadow_stats)
+        if pool is not None and any(pool.npu_buffer_limits.values()):
+            pool.complete_npu_dma()
+            queue = getattr(self, "_exclusive_transfers", None)
+            if queue is not None:
+                queue.complete()
+            logger.info("[EXCLUSIVE-NPU-BUFFER] final limits=%s counters=%s",
+                        pool.npu_buffer_limits, pool.npu_buffer_stats)
         # Cached views retain backing tensors until all worker DMA is retired.
         getattr(self, "_expert_h2d_views", {}).clear()
         getattr(self, "_retired_expert_h2d_views", []).clear()
@@ -4286,7 +4422,16 @@ class ExpertOffloadManager:
             l2p_list = log2phy_np.tolist()
             slot_owner = {s: e for e, s in enumerate(l2p_list) if s >= 0}
             pool = getattr(self, "_exclusive_pool", None)
-            if pool is not None:
+            npu_needs_wait = False
+            npu_buffers = pool is not None and any(pool.npu_buffer_limits.values())
+            if npu_buffers:
+                slot_owner, npu_needs_wait = pool.reconcile_npu_demand(layer_idx, slot_owner, needed)
+                # The predictor never writes device mapping. Rebase the captured
+                # D2H snapshot here, then publish through the existing H2D node.
+                log2phy_np[:] = -1
+                for slot, eid in slot_owner.items():
+                    log2phy_np[eid] = slot
+            elif pool is not None:
                 actual = {slot: eid for (idx, slot), eid in pool.resident.items() if idx == layer_idx}
                 if slot_owner != actual:
                     raise RuntimeError("Exclusive Host ownership disagrees with the replayed device mapping")
@@ -4344,6 +4489,7 @@ class ExpertOffloadManager:
             if self.cache_policy is not None and not is_prefetch:
                 self._record_cache_stats(layer_idx, already_there, need_to_load, needed, on_device)
             reusable_slots = [s for s, e in slot_owner.items() if e not in needed]  # slots to recycle
+            empty_slots = sorted(pool.npu_empty[layer_idx]) if npu_buffers else []
 
             if self._debug:
                 flag = "[PREFETCH-W]" if is_prefetch else "[UPDATE-W]"
@@ -4362,13 +4508,13 @@ class ExpertOffloadManager:
                     needed,
                     topk_ids_h,
                 )
-                if need_to_load and len(need_to_load) > len(reusable_slots):
+                if need_to_load and len(need_to_load) > len(reusable_slots) + len(empty_slots):
                     logger.info(
                         "%s l=%d SHORTFALL: need %d load but only %d slots, to_load=%s",
                         flag,
                         layer_idx,
                         len(need_to_load),
-                        len(reusable_slots),
+                        len(reusable_slots) + len(empty_slots),
                         sorted(need_to_load)[:20],
                     )
 
@@ -4385,18 +4531,23 @@ class ExpertOffloadManager:
                 eligible = [eid for eid in slot_owner.values() if eid not in needed]
                 eligible.sort(key=lambda eid: (scores[eid], last_used[eid], eid))
                 victims = iter(eligible[:len(need_to_load)])
-            elif self.cache_policy is not None:
+            elif self.cache_policy is not None and len(need_to_load) > len(empty_slots):
                 victims = iter(
                     self.cache_policy.choose_victims(
                         layer_idx,
                         slot_owner,
                         protected=needed,
-                        count=len(need_to_load),
+                        count=len(need_to_load) - len(empty_slots),
                     )
                 )
+            if victims is None:
+                victims = iter(())
             trace.mark(CpuPrefetchPhase.VICTIM_END)
             for eid in need_to_load:
-                if self.cache_policy is not None:
+                if empty_slots:
+                    slot = empty_slots.pop()
+                    victim = None
+                elif self.cache_policy is not None:
                     victim = next(victims, None)
                     slot = int(log2phy_np[victim]) if victim is not None else -1
                 elif reusable_slots:
@@ -4425,10 +4576,9 @@ class ExpertOffloadManager:
                 # transport batch after the loop so MemFabric sparse_copy sees a single descriptor list
                 planned_loads.append((slot, eid))
                 # Update mapping
-                if victim is None:
-                    victim = slot_owner[slot]
-                log2phy_np[victim] = -1  # evict old occupant
-                on_device.discard(victim)
+                if victim is not None:
+                    log2phy_np[victim] = -1  # evict old occupant
+                    on_device.discard(victim)
                 log2phy_np[eid] = slot  # assign slot to new expert
                 slot_owner[slot] = eid
                 on_device.add(eid)
@@ -4534,10 +4684,17 @@ class ExpertOffloadManager:
             # With Host prefetch, an all-hit layer only READS its device
             # weights. Its pending backup reads may overlap GMM safely; do
             # not stall computation on speculative D2H that is not needed.
-            if (getattr(self, "_exclusive_pool", None) is None
-                    or (not planned_loads and not self.offload_config.exclusive_host_prefetch_enabled)):
+            if (pool is None
+                    or (not planned_loads and (
+                        npu_needs_wait
+                        or not (self.offload_config.exclusive_host_prefetch_enabled or npu_buffers)))):
                 self._synchronize_h2d(stream=chosen_load_stream)
             trace.mark(CpuPrefetchPhase.H2D_SYNC_END)
+            if npu_buffers and not is_prefetch:
+                # Current routing is authoritative. Only unused slots retire,
+                # so these D2H reads overlap GMM without a compute-stream wait.
+                for slot, eid in self._maintain_exclusive_npu_buffers(layer, layer_idx):
+                    log2phy_np[eid] = -1
         trace.mark(CpuPrefetchPhase.LOAD_STREAM_EXIT)
 
     def _preload_hot_experts(self):
@@ -4641,10 +4798,11 @@ class ExpertOffloadManager:
             self._synchronize_h2d()
 
     def _init_exclusive_host_prefetch(self, model, num_moe_layers):
-        # Cache-only mode retains reactive H2D sources. It needs neither gate
-        # clones nor route staging buffers, prediction kernels or callbacks.
-        if not (self.offload_config.exclusive_host_prefetch_enabled
-                and self.offload_config.exclusive_host_prefetch_d2h):
+        # Cache-only mode still needs no predictor unless NPU buffers opt in.
+        npu_limits = getattr(getattr(self, "_exclusive_pool", None), "npu_buffer_limits", {})
+        if not (any(npu_limits.values()) or (
+                self.offload_config.exclusive_host_prefetch_enabled
+                and self.offload_config.exclusive_host_prefetch_d2h)):
             return
         self.register_gate_weights(model)
         for idx in range(1, num_moe_layers):
@@ -4654,7 +4812,8 @@ class ExpertOffloadManager:
             )
 
     def _trigger_exclusive_host_prefetch(self, layer, hidden_states):
-        if not self.offload_config.exclusive_host_prefetch_d2h:
+        npu_limits = getattr(getattr(self, "_exclusive_pool", None), "npu_buffer_limits", {})
+        if not (self.offload_config.exclusive_host_prefetch_d2h or any(npu_limits.values())):
             return
         if (hidden_states is None or self._skip_prefill or self._exclusive_pool is None
                 or hidden_states.shape[0] > self.offload_threshold):
@@ -4706,13 +4865,36 @@ class ExpertOffloadManager:
         return [eid for slot, eid in sorted(owners.items(), reverse=True)
                 if eid not in scores][:len(predicted_misses)]
 
+    def _select_exclusive_npu_prefetch(self, layer_idx, ids_h, weights_h):
+        """Prediction only consumes empty buffers; it never selects a victim."""
+        pool = self._exclusive_pool
+        available = min(len(pool.npu_empty[layer_idx]),
+                        pool.npu_buffer_capacity(layer_idx) - len(pool.npu_buffers[layer_idx]))
+        limit = min(self.topk, self.offload_config.exclusive_host_prefetch_num, available)
+        if limit <= 0:
+            return []
+        scores = {}
+        for ids, weights in zip(ids_h.tolist(), weights_h.tolist()):
+            for eid, weight in zip(ids, weights):
+                if 0 <= eid < self.num_total_experts:
+                    scores[eid] = max(scores.get(eid, float("-inf")), float(weight))
+        resident = {eid for (idx, slot), eid in pool.resident.items() if idx == layer_idx}
+        incoming = sorted((eid for eid in scores if eid not in resident),
+                          key=lambda eid: (-scores[eid], eid))[:limit]
+        return list(zip(sorted(pool.npu_empty[layer_idx], reverse=True), incoming))
+
     def _exclusive_host_prefetch(self, args):
-        if not self.offload_config.exclusive_host_prefetch_d2h:
+        early_d2h = self.offload_config.exclusive_host_prefetch_d2h
+        npu_limits = getattr(getattr(self, "_exclusive_pool", None), "npu_buffer_limits", {})
+        npu_buffers = any(npu_limits.values())
+        if not (early_d2h or npu_buffers):
             return
         layer_idx, ids_h, weights_h = args
         pool = self._exclusive_pool
         layer = self.moe_layers[layer_idx]
         def prepare(plan):
+            if npu_buffers:
+                return tuple(plan)
             tasks = []
             for slot, eid, buffer in plan:
                 reverse = self._build_expert_h2d_tasks(layer, layer_idx, eid, slot, host_bundle=buffer)
@@ -4720,19 +4902,35 @@ class ExpertOffloadManager:
                                          name="exclusive-backup-" + t.name, direction=CopyDirection.D2H)
                              for t in reverse)
             return tasks
+        def enqueue_backups(prepared):
+            if npu_buffers:
+                self._enqueue_exclusive_npu_transfer(layer, layer_idx, CopyDirection.D2H, prepared)
+                pool.npu_pending_downloads.update((layer_idx, slot) for slot, _, _ in prepared)
+            else:
+                self._get_h2d_transport().copy_batch(prepared)
+
         try:
             with pool.lock, torch.inference_mode(), torch_npu.npu.stream(self.load_stream):
-                victims = self._select_exclusive_prefetch_victims(layer_idx, ids_h, weights_h)
-                pool.prefetch_backups(
-                    layer_idx, victims, self.offload_config.exclusive_host_prefetch_d2h,
-                    prepare, self._get_h2d_transport().copy_batch,
-                )
+                if early_d2h:
+                    victims = self._select_exclusive_prefetch_victims(layer_idx, ids_h, weights_h)
+                    pool.prefetch_backups(
+                        layer_idx, victims, True, prepare, enqueue_backups,
+                    )
+                if npu_buffers:
+                    loads = self._select_exclusive_npu_prefetch(layer_idx, ids_h, weights_h)
+                    self._exclusive_swap_batch(layer, layer_idx, loads, prefetch=True)
                 interval = max(1, self.offload_config.cache_stats_log_interval)
-                if pool.shadow_stats["predictions"] % interval == 0:
+                if early_d2h and pool.shadow_stats["predictions"] % interval == 0:
                     logger.info("[EXCLUSIVE-HOST-CACHE] capacity_bytes=%d counters=%s",
                                 pool.shadow_capacity_bytes, pool.shadow_stats)
-                # Deliberately no synchronize: next-layer swaps use this same
-                # stream, so its backup reads precede any slot overwrite.
+                if npu_buffers and pool.npu_buffer_stats["predictions"] % interval == 0:
+                    logger.info("[EXCLUSIVE-NPU-BUFFER] limits=%s active=%s empty=%s pending_d2h=%d counters=%s",
+                                pool.npu_buffer_limits,
+                                {idx: len(entries) for idx, entries in pool.npu_buffers.items()},
+                                {idx: len(slots) for idx, slots in pool.npu_empty.items()},
+                                len(pool.npu_pending_downloads), pool.npu_buffer_stats)
+                # No synchronize: all exchanges and backups share load_stream.
+                # Reactive routing joins only if it actually needs pending slots.
         except BaseException:
             self._synchronize_h2d()
             raise
@@ -4867,8 +5065,9 @@ class ExpertOffloadManager:
         of the tuple _stage_predicted_topk returns, and they are unpacked
         inside _dispatch_prefetch.
         """
-        if getattr(self.offload_config, "exclusive_host_prefetch_enabled", False):
-            if self.offload_config.exclusive_host_prefetch_d2h:
+        npu_buffers = getattr(self.offload_config, "exclusive_npu_buffer_ratio", 0) > 0
+        if getattr(self.offload_config, "exclusive_host_prefetch_enabled", False) or npu_buffers:
+            if self.offload_config.exclusive_host_prefetch_d2h or npu_buffers:
                 self._trigger_exclusive_host_prefetch(layer, hidden_states)
             return
         if not self.offload_config.expert_prefetch_enabled:
