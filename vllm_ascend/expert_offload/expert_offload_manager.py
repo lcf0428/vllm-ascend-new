@@ -3417,10 +3417,11 @@ class ExpertOffloadManager:
             return
         config = self.offload_config.global_store_config
         layers = [layer.layer_name for layer in self.moe_layers]
-        staging_settings = tuple(config.transport[name] for name in (
+        staging_settings = None if config.pinned else tuple(config.transport[name] for name in (
             "staging_backend", "staging_buffer_experts", "staging_submit_experts", "staging_pack_threads"))
-        if any(settings != staging_settings for settings in self._global_all_gather(staging_settings)):
-            raise ValueError("Every rank must use the same staging backend, budget, chunk size and worker count")
+        storage_settings = (config.host["backing"], config.transport["inter_node"], staging_settings)
+        if any(settings != storage_settings for settings in self._global_all_gather(storage_settings)):
+            raise ValueError("Every rank must use the same Host backing, inter-node transport and staging settings")
         if len(set(layers)) != len(layers):
             raise ValueError("Global expert directory requires unique layer names")
         experts = []
@@ -3434,9 +3435,11 @@ class ExpertOffloadManager:
                         if layer_idx < len(values) and local < len(values[layer_idx]):
                             fields[attr] = values[layer_idx][local]
                 experts.append((ExpertKey(self._global_model_id, "target", name, eid), fields))
-        bank_sizes = staging_buffer_sizes(experts, config.transport["staging_buffer_experts"])
+        bank_sizes = ()
         chunk_counts = None
-        if config.transport["staging_backend"] == "native":
+        if not config.pinned:
+            bank_sizes = staging_buffer_sizes(experts, config.transport["staging_buffer_experts"])
+        if not config.pinned and config.transport["staging_backend"] == "native":
             from vllm_ascend.expert_offload.global_store.native_staging import staging_chunk_layout
 
             bank_sizes, chunk_counts = staging_chunk_layout(
@@ -3444,9 +3447,21 @@ class ExpertOffloadManager:
         if config.transport["inter_node"] == "rdma" and max(bank_sizes) > MAX_RDMA_READ_BYTES:
             raise ValueError("Each staging bank must be below 4 GiB for uint32 RDMA reads; "
                              "reduce staging_buffer_experts")
-        staging = torch.empty(sum(bank_sizes), dtype=torch.uint8, device="cpu", pin_memory=True)
+        staging = None if config.pinned else torch.empty(
+            sum(bank_sizes), dtype=torch.uint8, device="cpu", pin_memory=True)
         store = GlobalExpertStore(config, self.ep_rank, self.ep_size, self._global_all_gather,
                                   self._global_model_id, layers, experts, staging)
+        pinned_transport = None
+        if config.pinned:
+            from vllm_ascend.expert_offload.global_store.pinned import create_pinned_transport
+
+            try:
+                pinned_transport = create_pinned_transport(store, self._get_h2d_transport(), self.load_stream.device)
+            except BaseException:
+                # No manager views exist yet; factory has rolled back each
+                # rank's registrations before this collective unmaps the store.
+                store.close()
+                raise
         # Preserve metadata expected by pool allocation, but point every owner
         # tensor at the canonical MAP_SHARED region. No private full copy stays.
         self._expert_h2d_views = {}
@@ -3468,7 +3483,11 @@ class ExpertOffloadManager:
         # allocator cache as an entire extra owner shard. No server setting
         # or other process's allocator is affected by this call.
         torch_npu.npu.host_empty_cache()
-        if chunk_counts is None:
+        if pinned_transport is not None:
+            self.h2d_transport = pinned_transport
+            logger.info("[GLOBAL-EXPERT-STORE] backing=memfd_pinned registered_bytes_per_rank=%d "
+                        "staging_bytes_per_rank=0", pinned_transport.registered_bytes)
+        elif chunk_counts is None:
             self.h2d_transport = StagingTransport(store, staging, self._get_h2d_transport(), bank_sizes)
         else:
             from vllm_ascend.expert_offload.global_store.native_staging import create_native_staging
@@ -3490,13 +3509,19 @@ class ExpertOffloadManager:
         logger.info("[GLOBAL-EXPERT-STORE] READY: EP=%d canonical_bytes=%d staging_bytes_per_rank=%d "
                     "staging_buffer_experts=%d staging_bank_bytes=%s job=%s",
                     self.ep_size, sum(m["size"] for m in store.directory.manifests.values()),
-                    staging.numel(), config.transport["staging_buffer_experts"], bank_sizes, store.job_dir)
+                    0 if staging is None else staging.numel(),
+                    0 if config.pinned else config.transport["staging_buffer_experts"], bank_sizes, store.job_dir)
 
     def _global_prefill_load(self, layer_idx, pool_slot, base, shard):
         with torch_npu.npu.stream(self.load_stream):
-            for local, eid in enumerate(range(base, base + shard)):
-                tasks = self._build_prefill_h2d_tasks(layer_idx, pool_slot, eid, local)
+            if self._global_store.config.pinned:
+                tasks = [task for local, eid in enumerate(range(base, base + shard))
+                         for task in self._build_prefill_h2d_tasks(layer_idx, pool_slot, eid, local)]
                 self._get_h2d_transport().copy_batch(tasks)
+            else:
+                for local, eid in enumerate(range(base, base + shard)):
+                    tasks = self._build_prefill_h2d_tasks(layer_idx, pool_slot, eid, local)
+                    self._get_h2d_transport().copy_batch(tasks)
             self._refresh_prefill_fp32_scale(pool_slot, shard)
             self._synchronize_h2d()
 

@@ -47,8 +47,13 @@ class GlobalStoreConfig:
         graph = _section(values.get("graph"), {"mc2_decode": False}, "graph")
         if host["mode"] not in ("legacy", "global_sharded"):
             raise ValueError("host_storage.mode must be legacy or global_sharded")
-        if host["backing"] not in ("memfd", "file"):
-            raise ValueError("host_storage.backing must be memfd or file")
+        if host["backing"] not in ("memfd", "file", "memfd_pinned"):
+            raise ValueError("host_storage.backing must be memfd, file or memfd_pinned")
+        pinned = host["backing"] == "memfd_pinned"
+        if pinned and host["mode"] != "global_sharded":
+            raise ValueError("memfd_pinned requires host_storage.mode=global_sharded")
+        if pinned and transport["inter_node"] != "disabled":
+            raise ValueError("memfd_pinned requires inter_node=disabled (locally mapped owners)")
         if type(host["replicas"]) is not int or host["replicas"] != 1:
             raise ValueError("Version 1 supports exactly one Host replica")
         if transport["intra_node"] != "shared_memory":
@@ -57,9 +62,9 @@ class GlobalStoreConfig:
             raise ValueError("transport.inter_node must be disabled, tcp or rdma")
         if transport["control_backend"] not in ("gloo", "shared_memory"):
             raise ValueError("transport.control_backend must be gloo or shared_memory")
-        if transport["staging_backend"] not in ("torch", "native"):
+        if not pinned and transport["staging_backend"] not in ("torch", "native"):
             raise ValueError("transport.staging_backend must be torch or native")
-        if transport["staging_backend"] == "native" and host["mode"] != "global_sharded":
+        if not pinned and transport["staging_backend"] == "native" and host["mode"] != "global_sharded":
             raise ValueError("native staging requires host_storage.mode=global_sharded")
         if transport["control_backend"] == "shared_memory" and host["mode"] != "global_sharded":
             raise ValueError("shared_memory control requires host_storage.mode=global_sharded")
@@ -67,22 +72,23 @@ class GlobalStoreConfig:
             raise ValueError("Version 1 requires stable placement within the EP group")
         if type(graph["mc2_decode"]) is not bool:
             raise TypeError("graph.mc2_decode must be boolean")
-        for name, value in (("staging_buffer_experts", transport["staging_buffer_experts"]),
-                            ("staging_submit_experts", transport["staging_submit_experts"]),
-                            ("staging_pack_threads", transport["staging_pack_threads"]),
-                            ("timeout_s", transport["timeout_s"]),
-                            ("startup_timeout_s", host["startup_timeout_s"])):
+        positive_options = [("timeout_s", transport["timeout_s"]),
+                            ("startup_timeout_s", host["startup_timeout_s"])]
+        if not pinned:
+            positive_options.extend((name, transport[name]) for name in (
+                "staging_buffer_experts", "staging_submit_experts", "staging_pack_threads"))
+        for name, value in positive_options:
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
         if type(transport["rdma_port"]) is not int or transport["rdma_port"] <= 0:
             raise ValueError("rdma_port must be positive")
         if type(transport["rdma_gid_index"]) is not int or transport["rdma_gid_index"] < 0:
             raise ValueError("rdma_gid_index must be nonnegative")
-        if transport["staging_buffer_experts"] < 2:
+        if not pinned and transport["staging_buffer_experts"] < 2:
             raise ValueError("staging_buffer_experts must be >= 2 (two banks total)")
-        if transport["staging_pack_threads"] > 64:
+        if not pinned and transport["staging_pack_threads"] > 64:
             raise ValueError("staging_pack_threads must be <= 64")
-        if transport["staging_backend"] == "native":
+        if not pinned and transport["staging_backend"] == "native":
             if transport["staging_submit_experts"] >= transport["staging_buffer_experts"]:
                 raise ValueError("staging_submit_experts must be smaller than staging_buffer_experts")
             if transport["inter_node"] != "disabled":
@@ -127,3 +133,7 @@ class GlobalStoreConfig:
     @property
     def enabled(self):
         return self.host["mode"] == "global_sharded"
+
+    @property
+    def pinned(self):
+        return self.host["backing"] == "memfd_pinned"

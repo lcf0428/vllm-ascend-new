@@ -15,7 +15,7 @@ class SharedRegion:
         self.path = Path(path)
         self.size = size
         self.owner_fd = None
-        memory_backed = create and backing == "memfd"
+        memory_backed = create and backing in ("memfd", "memfd_pinned")
         flags = os.O_RDWR | (os.O_CREAT | os.O_EXCL if create else 0)
         if memory_backed:
             fd = os.memfd_create("vllm-expert-owner", os.MFD_CLOEXEC)
@@ -64,7 +64,11 @@ class SharedRegion:
                 writes.append((offset, nbytes, storage.data_ptr()))
                 offset += nbytes
             bundles.append(Bundle(key, owner, tuple(fields)))
-        region = cls(path, max(offset, 1), create=True, backing=backing)
+        size = max(offset, 1)
+        if backing == "memfd_pinned":
+            # Register only pages belonging to this mapping, including its tail.
+            size = (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
+        region = cls(path, size, create=True, backing=backing)
         for offset, nbytes, pointer in writes:
             ctypes.memmove(region.address + offset, pointer, nbytes)
         return region, tuple(bundles)

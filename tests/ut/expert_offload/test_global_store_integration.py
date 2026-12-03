@@ -5,6 +5,7 @@ the methods under test are the production methods, not copies of their logic.
 """
 
 import ast
+import contextlib
 import logging
 import threading
 from enum import Enum, IntEnum
@@ -14,6 +15,8 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+
+from vllm_ascend.expert_offload.global_store.config import GlobalStoreConfig
 
 ROOT = Path(__file__).resolve().parents[3] / "vllm_ascend"
 
@@ -26,6 +29,69 @@ def production_method(file, class_name, method, namespace):
     module = ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[]))
     exec(compile(module, str(ROOT / file), "exec"), namespace)
     return namespace[method]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_pinned_manager_skips_staging_and_cleans_failed_initialization(tmp_path, monkeypatch, fail):
+    from vllm_ascend.expert_offload.global_store import control, executor, pinned, staging, store
+
+    config = GlobalStoreConfig.parse({
+        "expert_offload": True, "enable_multi_card": True,
+        "host_storage": {"mode": "global_sharded", "runtime_dir": str(tmp_path), "backing": "memfd_pinned"},
+        "transport": {"staging_buffer_experts": None, "staging_backend": "unused"},
+    })
+    canonical = SimpleNamespace(local_tensor=lambda source: torch.zeros(1), source=lambda *a: None,
+                                directory=SimpleNamespace(manifests={0: {"size": 4096}}),
+                                job_dir=tmp_path, close=Mock())
+    constructor = Mock(return_value=canonical)
+    backend = SimpleNamespace(registered_bytes=4096)
+    create = Mock(side_effect=RuntimeError("peer registration failed")) if fail else Mock(return_value=backend)
+    monkeypatch.setattr(store, "GlobalExpertStore", constructor)
+    monkeypatch.setattr(pinned, "create_pinned_transport", create)
+    monkeypatch.setattr(staging, "staging_buffer_sizes", Mock(side_effect=AssertionError("staging sized")))
+    monkeypatch.setattr(control.SharedMemoryControl, "bootstrap", Mock(return_value=None))
+    monkeypatch.setattr(executor, "TransferExecutor", Mock())
+    namespace = {"torch": torch, "gc": SimpleNamespace(collect=lambda: None),
+                 "torch_npu": SimpleNamespace(npu=SimpleNamespace(host_empty_cache=lambda: None)),
+                 "logger": logging.getLogger(__name__)}
+    method = production_method("expert_offload/expert_offload_manager.py", "ExpertOffloadManager",
+                               "_initialize_global_store", namespace)
+    manager = SimpleNamespace(offload_config=SimpleNamespace(global_store_config=config),
+                              moe_layers=[SimpleNamespace(layer_name="layer")],
+                              _global_all_gather=lambda value: [value], _shard_size=1, _shard_base=0,
+                              _global_model_id="test", ep_rank=0, ep_size=1, num_total_experts=1,
+                              w13_weights_cpu=[[torch.zeros(1)]], w2_weights_cpu=[[torch.zeros(1)]],
+                              scale_cpu_buffers={}, offset_cpu_buffers={}, scale_bias_cpu_buffers={},
+                              _get_h2d_transport=lambda: None, load_stream=SimpleNamespace(device=torch.device("cpu")),
+                              _control_timeout_exit=Mock())
+    if fail:
+        with pytest.raises(RuntimeError, match="peer registration"):
+            method(manager)
+        canonical.close.assert_called_once()
+        assert not hasattr(manager, "_global_store")
+    else:
+        method(manager)
+        assert manager.h2d_transport is backend and manager._global_store is canonical
+        canonical.close.assert_not_called()
+    assert constructor.call_args.args[-1] is None  # No pinned Host staging allocation.
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_pinned_prefill_batches_before_scale_refresh_and_final_sync(pinned):
+    calls = []
+    backend = SimpleNamespace(copy_batch=lambda tasks: calls.append(("copy", list(tasks))))
+    manager = SimpleNamespace(load_stream=object(),
+                              _global_store=SimpleNamespace(config=SimpleNamespace(pinned=pinned)),
+                              _build_prefill_h2d_tasks=lambda layer, pool, eid, local: [eid],
+                              _get_h2d_transport=lambda: backend,
+                              _refresh_prefill_fp32_scale=lambda *a: calls.append("scale"),
+                              _synchronize_h2d=lambda: calls.append("sync"))
+    namespace = {"torch_npu": SimpleNamespace(npu=SimpleNamespace(stream=lambda _: contextlib.nullcontext()))}
+    method = production_method("expert_offload/expert_offload_manager.py", "ExpertOffloadManager",
+                               "_global_prefill_load", namespace)
+    method(manager, 0, 0, 4, 3)
+    expected = [("copy", [4, 5, 6])] if pinned else [("copy", [4]), ("copy", [5]), ("copy", [6])]
+    assert calls == expected + ["scale", "sync"]
 
 
 def test_eager_error_propagates_and_graph_error_terminates():

@@ -33,13 +33,19 @@ def staging_chunk_layout(experts, budget, submit):
 
 def build_native_staging(directory, *, cpu_test=False):
     """Build against this interpreter's Torch ABI, without pip or global caches."""
+    return build_native_extension(directory, Path(__file__).with_suffix(".cpp"),
+                                  "expert_staging", cpu_test=cpu_test)
+
+
+def build_native_extension(directory, source, name_prefix, *, cpu_test=False):
+    """Build a bundled offload extension in this job's private directory."""
     from torch.utils.cpp_extension import include_paths, library_paths
 
-    source = Path(__file__).with_suffix(".cpp")
+    source = Path(source)
     identity = (source.read_bytes() + str((torch.__version__, torch._C._GLIBCXX_USE_CXX11_ABI,
                                          sysconfig.get_config_var("SOABI"), cpu_test)).encode())
     digest = hashlib.sha256(identity).hexdigest()[:16]
-    name = f"expert_staging_{digest}"
+    name = f"{name_prefix}_{digest}"
     directory = Path(directory)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     output = directory / (name + sysconfig.get_config_var("EXT_SUFFIX"))
@@ -67,7 +73,7 @@ def build_native_staging(directory, *, cpu_test=False):
             subprocess.run(command, check=True, capture_output=True, timeout=BUILD_TIMEOUT_S)
         except subprocess.CalledProcessError as exc:
             output.unlink(missing_ok=True)
-            raise RuntimeError(f"Native staging compilation failed: {exc.stderr.decode(errors='replace')}") from exc
+            raise RuntimeError(f"{source.stem} compilation failed: {exc.stderr.decode(errors='replace')}") from exc
         output.chmod(0o600)
     return output
 

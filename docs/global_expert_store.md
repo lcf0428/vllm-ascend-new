@@ -2,8 +2,10 @@
 
 This is an opt-in functional implementation. A synthetic BF16 MoE has passed
 TP=2/EP=2 MC2 FULL capture/replay on two NPUs, including expert paging and
-ALLTOALL fallback. DeepSeek FP4 inference, DSpark end-to-end generation, TP=4
-FULL graphs and real RDMA transfers still require separate acceptance.
+ALLTOALL fallback. DeepSeek-V4-Flash-0731 with `memfd_pinned`, TP=2/EP=2 and
+DSpark (7 speculative tokens) has passed model startup, FULL graph capture and
+a short generation smoke test on Ascend950. Broader accuracy/performance
+acceptance, TP=4 FULL graphs and real RDMA transfers remain separate work.
 
 ## Supported scope
 
@@ -76,7 +78,65 @@ containers/namespaces may need a network transport even on one physical host.
 it requires enough backing filesystem space and can page to disk. No tmpfs
 mount, container configuration or server environment is changed automatically.
 
-Each rank has one pinned allocation split into two DMA banks. Configure
+`backing=memfd_pinned` uses the same single-copy memfd store, but every rank
+registers all locally mapped owner regions with `aclrtHostRegisterV2` and
+`ACL_HOST_REG_PINNED` for its NPU before startup READY. Only change `backing`;
+no pin budget, registration chunk or H2D-mode option is required. This mode
+requires `mode=global_sharded`, `inter_node=disabled`, and compatible CANN/driver
+support for registering shared Host pages. All ranks must select the same backing.
+The TP/EP restrictions above still apply.
+
+```json
+"host_storage": {
+  "mode": "global_sharded",
+  "backing": "memfd_pinned",
+  "runtime_dir": "/home/l00955465/expert_store"
+},
+"transport": {"inter_node": "disabled", "timeout_s": 60}
+```
+
+The pinned size is the sum of all canonical physical weight/quant allocations,
+including NZ padding, field alignment, and one page-aligned tail per owner.
+Registration reuses these physical pages; it does not create full private copies.
+Each rank logs `registered_bytes_per_rank`; registration metadata is per process/NPU,
+so summing that counter across ranks does not measure unique physical Host bytes.
+Host memory must accommodate the full store and temporary startup owner buffers;
+the launcher's process-local `ulimit -l unlimited` remains applicable.
+
+No Host staging buffer or pack worker is created. Existing `staging_backend`,
+`staging_buffer_experts`, `staging_submit_experts`, and `staging_pack_threads`
+are unused and may be removed from this mode's configuration. Their validation
+and behavior are unchanged for `memfd` and `file`. Raw/NZ weights go directly
+from canonical pages to their destination storage. Quant attributes first DMA
+their physical bytes to reusable NPU scratch, then apply dtype/stride/reshape
+conversion on the load stream. H2D for the batch is enqueued before these
+conversions, with no per-expert Host packing or bank-reuse wait. Device scratch
+is sized from the actual quant fields and is separate from Host pinned bytes.
+
+Rank zero builds the native C++17 submitter in the private job directory,
+using the same compiler/Torch-NPU/CANN requirements as native staging below.
+Registration uses an internal fixed chunk size. A field crossing a registration
+boundary is submitted as several DMA requests on the same load stream, without
+Host staging or an intermediate synchronization. Raw weights and quant scratch
+uploads both obey these boundaries. `PinnedTransport.last_stats["dma_copies"]`
+counts the resulting requests; `copies` remains the number of logical fields.
+Any registration or startup
+failure is reported across ranks and successful registrations are rolled back;
+there is no silent staging fallback. Close drains DMA before unregistering
+and unmapping. Derived-scale refresh and distributed READY/placement commit
+keep their existing order. Removing Host packing eliminates its bubbles;
+continuous DMA and service latency still depend on submission, stream dependencies,
+and the actual workload. Revert by selecting `backing=memfd` and restarting.
+
+CPU regression: `tests/ut/expert_offload/test_pinned_store.py`. Small two-NPU
+acceptance: `tests/e2e/nightly/single_node/expert_offload/test_memfd_pinned.py`
+(run with two explicitly selected idle cards and `pytest --noconftest`).
+`benchmarks/expert_offload/benchmark_pinned_store.py` compares native staging
+and direct H2D on synthetic weights on one selected NPU. Set `TMPDIR` to your
+own writable directory; compilation and temporary mappings stay there. Its
+transfer-plus-sync timings exclude model compute and are not service TPOT.
+
+For `memfd` and `file`, each rank has one pinned allocation split into two DMA banks. Configure
 `transport.staging_buffer_experts` (integer >= 2, default 4): this is the
 **total expert capacity per rank across both banks**, not the resident-device
 expert count and not the capacity of each bank. With 4, each bank holds two
