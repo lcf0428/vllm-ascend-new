@@ -43,6 +43,8 @@ class ExclusiveExpertPool:
         self.npu_buffers = {}
         self.npu_pending_slots = set()
         self.npu_pending_downloads = set()
+        self.npu_upload_fences = {}
+        self.npu_download_fences = {}
         self.npu_empty = {}
         self.npu_host_free = {}
         self.npu_host_capacity_bytes = 0
@@ -213,7 +215,7 @@ class ExclusiveExpertPool:
             self.npu_mapping_before.pop(layer_idx, None)
             return actual, must_wait
 
-    def maintain_npu_buffers(self, layer_idx, victims, prepare, enqueue, synchronize):
+    def maintain_npu_buffers(self, layer_idx, victims, prepare, enqueue, synchronize, *, host_ready=None):
         """Refill empty slots AFTER real demand is known, asynchronously.
 
         Victims must be absent from current routing, so their D2H reads can
@@ -241,7 +243,10 @@ class ExclusiveExpertPool:
             for eid in victims:
                 if not free:
                     break
-                buffer = free.pop()
+                ready = [i for i, buffer in enumerate(free) if host_ready is None or host_ready(buffer)]
+                if not ready:
+                    break
+                buffer = free.pop(ready[-1])
                 backup = shadows.pop(eid, None)
                 if backup is not None:
                     shadow_free.append(buffer)
@@ -276,11 +281,32 @@ class ExclusiveExpertPool:
             )
             return [(slot, eid) for slot, eid, _ in retired]
 
+    def track_npu_dma(self, layer_idx, slot, fence, *, upload):
+        """Fence identity is the generation of this slot's latest transfer."""
+        with self.lock:
+            pending = self.npu_pending_slots if upload else self.npu_pending_downloads
+            fences = self.npu_upload_fences if upload else self.npu_download_fences
+            key = (layer_idx, slot)
+            pending.add(key)
+            fences[key] = fence
+
+    def retire_npu_dma(self):
+        """Retire only completed generations; never clear unrelated transfers."""
+        with self.lock:
+            for pending, fences in ((self.npu_pending_slots, self.npu_upload_fences),
+                                    (self.npu_pending_downloads, self.npu_download_fences)):
+                for key, fence in tuple(fences.items()):
+                    if fence.query() and fences.get(key) is fence:
+                        del fences[key]
+                        pending.discard(key)
+
     def complete_npu_dma(self):
         """Called only after ALL streams serving this pool successfully drain."""
         with self.lock:
             self.npu_pending_slots.clear()
             self.npu_pending_downloads.clear()
+            self.npu_upload_fences.clear()
+            self.npu_download_fences.clear()
 
     @staticmethod
     def _take_shadow_buffer(shadows, free, protected):
@@ -381,20 +407,23 @@ class ExclusiveExpertPool:
                 raise RuntimeError("Exclusive expert pool is poisoned after a transfer failure")
             return self.host[layer_idx, eid]
 
-    def swap_batch(self, layer_idx, loads, prepare, enqueue, synchronize, *, prefetch=False):
+    def swap_batch(
+        self, layer_idx, loads, prepare, enqueue, synchronize, *, prefetch=False, drain=None, host_ready=None
+    ):
         """Plan, enqueue in stream order, wait once, then publish ownership.
 
         Without a cached victim: D2H(slot_i -> spare_i), H2D(source_i -> slot_i).
         With a cached victim, only H2D is required; its Host copy is promoted.
         Without retention spare_(i+1) = source_i; retaining source_i instead
         consumes a free/redundant cache allocation as the next spare. A
-        single ordered stream ensures each source's last read finishes before
-        its next overwrite. Unique device slots and initially Host-only
-        incoming IDs prevent intra-batch cycles.
+        transfer queue orders each source's last read before its next overwrite.
+        Ready spill allocations allow independent D2H destinations without new
+        memory. Unique slots and initially Host-only IDs prevent intra-batch cycles.
 
         prepare(plan) must not enqueue device work. enqueue(prepared) must
         preserve this order for ALL fields and retain their backing storage.
-        synchronize() must finish every enqueued copy and derived-data update.
+        synchronize() must finish this batch's H2D and its D2H predecessors.
+        drain(), if supplied, handles partial submission failures on ALL streams.
         The lock covers planning through completion, including other layers
         sharing the spare. Readers must not use Host sources concurrently.
         Empty slots consume only H2D and release their Host source as spill.
@@ -418,6 +447,9 @@ class ExclusiveExpertPool:
                 raise ValueError("Exclusive exchanges require nonresident incoming experts")
             layout = self.layouts[layer_idx]
             spare = self.spares[layout]
+            spill = list(self.npu_host_free.get(layer_idx, ()))
+            available_spill = [b for b in spill if host_ready is None or host_ready(b)]
+            used_spill, returned_spill = set(), []
             previous = self._layer_shadows.get(layer_idx, OrderedDict())
             shadows = previous.copy()
             free = list(self.shadow_free.get(layer_idx, ()))
@@ -436,31 +468,40 @@ class ExclusiveExpertPool:
                     continue
                 backup = shadows.pop(victim, None)
                 if backup is not None:
-                    # Its earlier D2H, if pending, precedes this H2D on the
-                    # same stream. Promote the victim copy; retain the source
+                    # A pending backup D2H fences the slot's next H2D.
+                    # Promote the victim copy; retain the source
                     # as the incoming resident's shadow, exchanging ownership.
                     plan.append(ExclusiveSwap(slot, eid, victim, source, backup, False))
                     shadows[eid] = source
                 else:
-                    plan.append(ExclusiveSwap(slot, eid, victim, source, spare))
+                    destination = available_spill.pop() if available_spill else spare
+                    independent = destination is not spare
+                    if independent:
+                        used_spill.add(id(destination))
+                    plan.append(ExclusiveSwap(slot, eid, victim, source, destination))
                     replacement = self._take_shadow_buffer(shadows, free, protected)
                     if replacement is not None:
                         shadows[eid] = source
-                        spare = replacement
+                    next_buffer = replacement if replacement is not None else source
+                    if independent:
+                        # Do not recycle a current H2D source within this plan.
+                        returned_spill.append(next_buffer)
                     else:
-                        spare = source
+                        spare = next_buffer
             prepared = prepare(tuple(plan))
             try:
                 enqueue(prepared)
                 synchronize()
-                self.complete_npu_dma()
+                self.retire_npu_dma()
             except BaseException:
                 self.failed = True
                 # Submission can fail after earlier DMA was queued. Retire it
                 # before unwinding descriptors; never publish a partial batch.
                 with suppress(BaseException):
-                    synchronize()
+                    (drain or synchronize)()
                 raise
+            if layer_idx in self.npu_host_free:
+                self.npu_host_free[layer_idx] = [b for b in spill if id(b) not in used_spill] + returned_spill
             for step in plan:
                 if step.victim >= 0:
                     self.host[layer_idx, step.victim] = step.destination

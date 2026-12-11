@@ -380,11 +380,18 @@ class ExclusivePoolTests(unittest.TestCase):
         self.assertFalse(config_type({}).exclusive_host_prefetch_enabled)
         self.assertFalse(config_type({}).exclusive_host_prefetch_d2h)
         self.assertEqual(config_type({}).exclusive_npu_buffer_ratio, 0.0)
+        self.assertFalse(config_type({}).exclusive_async_host_enabled)
+        for value in (None, 0, 1, "true"):
+            with self.subTest(async_host=value), self.assertRaises(TypeError):
+                config_type({"exclusive_async_host_enabled": value})
+        with self.assertRaisesRegex(ValueError, "requires exclusive_expert_storage"):
+            config_type({"exclusive_async_host_enabled": True})
         self.assertEqual(config_type({}).exclusive_host_cache_experts_per_layer, 2)
         self.assertEqual(config_type({}).exclusive_host_prefetch_num, 2)
         self.assertEqual(config_type({}).exclusive_host_prefetch_tokens, 1)
         valid = {"expert_offload": True, "exclusive_expert_storage": True}
         self.assertTrue(config_type(valid).prefill_delta_load)
+        self.assertTrue(config_type(valid | {"exclusive_async_host_enabled": True}).exclusive_async_host_enabled)
         dynamic = config_type(valid | {"exclusive_npu_buffer_ratio": 0.25, "num_device_experts": [4, 8]})
         self.assertEqual(dynamic.num_device_experts, [4, 8])
         self.assertEqual(dynamic.exclusive_npu_buffer_ratio, 0.25)

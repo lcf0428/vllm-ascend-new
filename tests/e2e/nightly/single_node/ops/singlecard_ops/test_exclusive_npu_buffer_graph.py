@@ -8,12 +8,12 @@ import torch_npu
 
 from vllm_ascend.expert_offload.exclusive_pool import ExclusiveExpertPool
 from vllm_ascend.expert_offload.expert_offload_manager import ExpertOffloadManager
-from vllm_ascend.expert_offload.h2d_transfer import TorchCopyH2DTransport
+from vllm_ascend.expert_offload.h2d_transfer import CopyDirection, TorchCopyH2DTransport
 
 
 @pytest.mark.parametrize("capture", [False, True])
 @pytest.mark.parametrize("early_d2h", [False, True])
-def test_dynamic_npu_buffers_reclaim_full_capacity(capture, early_d2h, host_cache=True):
+def test_dynamic_npu_buffers_reclaim_full_capacity(capture, early_d2h, host_cache=True, async_host=False):
     torch.npu.set_device(0)
     fields = ("w13", "w2", "w13_weight_scale", "w2_weight_scale")
     weights = [
@@ -32,11 +32,13 @@ def test_dynamic_npu_buffers_reclaim_full_capacity(capture, early_d2h, host_cach
         shard_per_rank=False,
         experts_pruning_enabled=False,
         exclusive_host_prefetch_enabled=host_cache,
+        exclusive_async_host_enabled=async_host,
         exclusive_host_prefetch_d2h=early_d2h,
         exclusive_host_prefetch_num=2,
         cache_stats_log_interval=10000,
     )
     manager.load_stream = torch_npu.npu.Stream()
+    manager._exclusive_d2h_stream = torch_npu.npu.Stream()
     submissions = []
 
     class RecordingTransport(TorchCopyH2DTransport):
@@ -72,6 +74,7 @@ def test_dynamic_npu_buffers_reclaim_full_capacity(capture, early_d2h, host_cach
         manager._exclusive_pool.configure_shadow_cache(2, allocate)
     manager._exclusive_pool.configure_npu_buffers(0.67, allocate)
     pool = manager._exclusive_pool
+    manager._init_exclusive_host_worker()
     route = torch.tensor([0, 1, 2], dtype=torch.int32, device="npu")
     predicted = torch.tensor([[6, 7]], dtype=torch.int32, device="npu")
     route_h = torch.empty(3, dtype=torch.int32, pin_memory=True)
@@ -86,7 +89,11 @@ def test_dynamic_npu_buffers_reclaim_full_capacity(capture, early_d2h, host_cach
 
     def prefetch(_):
         try:
-            manager._exclusive_host_prefetch((0, predicted_h, scores_h))
+            args = (0, predicted_h, scores_h)
+            if async_host:
+                manager._queue_exclusive_host_prefetch(args)
+            else:
+                manager._exclusive_host_prefetch(args)
         except BaseException as error:
             errors.append(error)
 
@@ -135,6 +142,9 @@ def test_dynamic_npu_buffers_reclaim_full_capacity(capture, early_d2h, host_cach
                 else:
                     record()
             torch.npu.synchronize()
+            if async_host:
+                manager._exclusive_host_worker.drain()
+                manager._synchronize_h2d()
             assert not errors, errors
             for offset, output in enumerate(outputs):
                 expected_ids = list(ids) + [ids[0]] * (3 - len(ids))
@@ -157,14 +167,23 @@ def test_dynamic_npu_buffers_reclaim_full_capacity(capture, early_d2h, host_cach
             assert addresses == [weight.data_ptr() for weight in weights]
         assert pool.npu_buffer_stats["prefetch_d2h"] == 0
         assert pool.npu_host_capacity_bytes == 2 * 4 * 1024
-        assert {stream_id for _, stream_id in submissions} == {manager.load_stream.npu_stream}
+        assert {stream_id for direction, stream_id in submissions if direction == CopyDirection.H2D} == {
+            manager.load_stream.npu_stream
+        }
+        assert {stream_id for direction, stream_id in submissions if direction == CopyDirection.D2H} == {
+            manager._exclusive_d2h_stream.npu_stream
+        }
+        assert manager.load_stream != manager._exclusive_d2h_stream
         assert pool.npu_buffer_stats["prefetched"] > 0
         assert pool.npu_buffer_stats["zero_capacity"] > 0
         if not early_d2h:
             assert pool.shadow_stats["backup_d2h"] == 0
     finally:
         stream.synchronize()
-        manager.load_stream.synchronize()
+        if async_host:
+            manager.close()
+        else:
+            manager._synchronize_h2d()
         torch_npu.npu._unsubscribe_report(stream)
 
 

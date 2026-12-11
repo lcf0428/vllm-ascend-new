@@ -111,6 +111,10 @@ class NpuBufferTests(unittest.TestCase):
             _load_expert_weights_into_slots=lambda obj, idx, loads: self.exchange(idx, loads),
             _get_h2d_transport=lambda: transport_type(),
             _synchronize_h2d=self.drain,
+            _exclusive_resources_ready=lambda resources: True,
+            _wait_exclusive_needed=lambda idx, needed: self.drain() if any(
+                layer == idx and self.pool.resident.get((layer, slot)) in needed
+                for layer, slot in self.pool.npu_pending_slots) else None,
             _enqueue_exclusive_npu_transfer=lambda obj, idx, direction, plan: self.refill_enqueue(idx, plan),
         )
         maintain = method("_maintain_exclusive_npu_buffers", CopyDirection=SimpleNamespace(D2H="d2h"))
@@ -349,6 +353,7 @@ class NpuBufferTests(unittest.TestCase):
         selector = method("_select_exclusive_npu_prefetch")
         manager = SimpleNamespace(
             _exclusive_pool=self.pool,
+            _exclusive_resources_ready=lambda resources: True,
             topk=3,
             num_total_experts=8,
             offload_config=SimpleNamespace(exclusive_host_prefetch_num=3),
@@ -386,6 +391,7 @@ class NpuBufferTests(unittest.TestCase):
             _select_exclusive_prefetch_victims=Mock(),
             _select_exclusive_npu_prefetch=Mock(return_value=[(2, 7)]),
             _exclusive_swap_batch=Mock(),
+            _retire_exclusive_transfers=Mock(),
             _synchronize_h2d=Mock(),
         )
         prefetch = method(
@@ -525,7 +531,7 @@ class TransferQueueTests(unittest.TestCase):
 
         def submit(direction, dependencies, operation):
             operation()
-            fence = object()
+            fence = Mock(completed=False)
             calls.append((direction, dependencies, fence))
             return fence
 
@@ -564,7 +570,7 @@ class TransferQueueTests(unittest.TestCase):
         self.assertFalse(queue.leases)
 
     def test_submission_failure_preserves_previous_dependencies(self):
-        submit = Mock(return_value=object())
+        submit = Mock(return_value=Mock(completed=False))
         queue = self.Queue(submit)
         fence = queue.enqueue("d2h", ("slot",), lambda: None)
         submit.side_effect = RuntimeError("DMA")

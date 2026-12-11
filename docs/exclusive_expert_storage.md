@@ -211,21 +211,36 @@ ownership rotates between those allocations. Startup logs spill_host_bytes and
 includes it in host_bytes. Prediction gate copies and small route buffers are
 additional ancillary allocations.
 
-All directions currently select the SAME load_stream. Directional submissions
-use ExclusiveTransferQueue slot/Host leases and completion fences. A lease tracks
-reads as well as writes, so a reused Host source cannot be overwritten by D2H
-until H2D finishes, and an empty slot cannot be overwritten until its refill D2H
-read finishes. H2D completion includes derived scale refreshes. Logical empty
-state is not a claim that DMA has finished: the dependency fences gate reuse.
+When any layer has a nonzero NPU buffer limit, H2D and derived scale updates
+use load_stream, while maintenance, reactive evictions, and optional early
+backups use a dedicated D2H stream created before capture. No additional
+configuration is required. Ratio zero retains the legacy single-stream path.
 
-The direction selection boundary is _exclusive_transfer_stream(direction).
-The dependency adapter emits wait_event when producer/consumer streams differ;
-the current single-stream path needs no extra cross-stream waits. Completion,
-Prefill transitions and shutdown drain both directional selections before
-retiring ownership leases. This prepares the storage lifecycle for separate
-H2D/D2H streams; this version does not expose a two-stream configuration.
-Reactive occupied-slot exchanges still preserve D2H -> H2D ordering per expert
-because the rotating Host spare can reuse the preceding H2D source.
+ExclusiveTransferQueue tracks per-slot and per-Host-allocation leases, including
+reads. Cross-stream wait_event dependencies prevent H2D from overwriting a slot
+still being downloaded, D2H from overwriting a Host source still being uploaded,
+and H2D from reading an incomplete Host download. Each expert has a completion
+fence covering all fields and, for H2D, its derived scale refreshes. Fence identity
+tracks transfer generations; completing an older copy cannot retire a newer one.
+Events and tensor views remain referenced until completion.
+
+Actual routing waits only for the H2D fences of its required experts and the
+D2H predecessors of those transfers. Unrelated D2H remains asynchronous. ACL
+Graph replay keeps the existing Host callback and mapping-upload boundary: the
+callback waits for required payloads before returning. DMA streams must never
+wait for that callback's compute-stream tail, which would create a cycle.
+Prefill transitions, reconfiguration, shutdown, and partial-submission cleanup
+still drain both DMA streams before releasing or repurposing allocations.
+
+Logical empty slots may still have pending DMA. Speculative H2D selects only
+ready empty slots and ready Host sources; otherwise it skips the prediction
+rather than inserting a wait at the front of H2D's FIFO. Maintenance likewise
+prefers ready slots and ready Host spill. Reactive exchanges use independently
+available spill allocations as D2H destinations when possible, returning their
+replacements only after the batch completes. This adds no Host or NPU weight
+allocations. Without independent storage, rotating-spare reuse retains its
+necessary H2D -> D2H dependency. Two streams permit independent directions to
+overlap; they do not remove dependencies on the same physical memory.
 
 Prediction runs before current-layer GMM with the existing
 exclusive_host_prefetch_num/tokens candidate limits. It is independent of
@@ -256,6 +271,13 @@ hardware query). Counters accumulate across all layers of this worker:
 - d2h_bytes: maintenance D2H payload, excluding reactive and early-backup D2H
   accounted in the Host-cache counters.
 
+The bidirectional benchmark reports median wall times for four pairs of 32 MiB
+copies per direction, comparing a shared stream against separate streams. It
+checks payload integrity and reports timings without a hardware-dependent
+speedup assertion. The gated-progress case holds unrelated D2H behind an event
+and verifies required H2D finishes before the gate is released. Full-model TPOT
+and a device timeline remain necessary for workload-level performance claims.
+
 A larger ratio lowers ordinary resident-cache capacity while buffers are reserved,
 and may cause more transfers. Compare TPOT and DMA overlap as well as prediction
 hit rate; these counters alone do not establish a speedup.
@@ -264,6 +286,7 @@ Dependency-free delayed-DMA and full-capacity regressions:
 
 ```bash
 python tests/ut/expert_offload/test_exclusive_npu_buffer.py -v
+python tests/ut/expert_offload/test_exclusive_dual_stream.py -v
 ```
 
 Small NPU eager/ACL-graph regressions without a checkpoint, parameterized
@@ -271,6 +294,7 @@ over early Host backups enabled/disabled:
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/test_exclusive_npu_buffer_graph.py
+pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/test_exclusive_dual_stream.py
 ```
 
 If model-download test dependencies such as modelscope are unavailable,
@@ -284,7 +308,13 @@ cases = runpy.run_path(
 for early_d2h in (False, True):
     for capture in (False, True):
         cases["test_dynamic_npu_buffers_reclaim_full_capacity"](capture, early_d2h)
-print("All four NPU cases passed")
+for capture in (False, True):
+    cases["test_dynamic_npu_buffers_without_host_shadow_cache"](capture)
+dual = runpy.run_path(
+    "tests/e2e/nightly/single_node/ops/singlecard_ops/test_exclusive_dual_stream.py")
+dual["test_required_h2d_progresses_while_unrelated_d2h_is_gated"]()
+dual["test_bidirectional_copy_benchmark"]()
+print("All eight NPU cases passed")
 PYTEST
 ```
 
@@ -401,3 +431,69 @@ outputs and live Host allocation bytes, measure startup peak separately, and
 profile both D2H and H2D. The swap tests use plain byte tensors; the NZ startup
 test checks format preservation only. Actual NZ/MXFP4 model execution must
 additionally validate physical layout roundtrips.
+
+## Optional asynchronous Host planning and buffer maintenance
+
+Set `expert_offload_config.exclusive_async_host_enabled=true` to move
+next-layer prediction planning and current-layer empty-slot maintenance onto
+one private Host worker. The default is `false`, which retains the existing
+inline callback implementation. This option requires exclusive expert storage;
+it is independent of the Host-cache and NPU-buffer settings.
+
+The stream-ordered prediction callback only snapshots the small CPU prediction
+tensors and submits a job. It does not plan or submit weight transfers. Every
+job owns its prediction snapshot, including across queued graph replays and
+different captured batch sizes. The worker uses DMA `SyncLaunchStream` objects
+created before capture: background commands cannot become trapped in the global
+taskqueue behind a blocked compute callback.
+
+A reactive callback joins queued Host work for **its own layer before acquiring
+the pool lock**, then retains the existing per-slot/per-Host-allocation transfer
+fences and required-payload joins. Background maintenance protects the latest
+actual routing. Its D2H reads therefore cannot target an expert used by the
+current GMM, and the next overwrite of that slot still depends on the D2H fence.
+A late prefetch may still delay its target layer; unrelated background DMA is
+not drained on every decode callback.
+
+The worker never writes the shared captured `log2phy_h` staging tensor.
+Maintenance retains the mapping snapshot preceding logical retirement in
+`npu_mapping_before`; the next reactive callback accepts that snapshot and
+rebases the mapping from committed pool ownership. Shutdown and eager Prefill
+transitions synchronize all producer streams in the current process/device
+while the worker remains alive, then drain Host jobs and DMA before reading or
+releasing expert storage. This also covers replay launched from another stream;
+the process/device barrier is never used in the ordinary decode callback.
+Worker failures poison the pool and are propagated to reactive/lifecycle
+barriers instead of publishing partially updated weights.
+
+The single-weight launcher exposes the same switch without changing defaults:
+
+```bash
+# Existing path
+bash /data/l00955465/single_weight/run_single_weight.sh --exclusive-async-host false
+
+# Background Host planning/maintenance
+bash /data/l00955465/single_weight/run_single_weight.sh --exclusive-async-host true
+
+# Inspect the choice without starting the service
+bash /data/l00955465/single_weight/run_single_weight.sh --exclusive-async-host true --print-exclusive-config
+```
+
+The switch only changes Host scheduling. In particular, it does not disable
+NPU prefetch when `exclusive_npu_buffer_ratio > 0`. Keep all other settings
+identical when comparing the old and new scheduling paths.
+
+Targeted regressions:
+
+```bash
+python tests/ut/expert_offload/test_exclusive_host_worker.py
+python tests/ut/expert_offload/test_exclusive_pool.py
+python tests/ut/expert_offload/test_exclusive_dual_stream.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/test_exclusive_async_host.py
+```
+
+The NPU regression covers a deliberately blocked prefetch planner and refill
+worker (current graph computation must still finish), repeated eager and graph
+routing with correct/incorrect predictions, full-capacity reclaim, Host-cache
+and early-D2H combinations, two-layer queued graph replays, fixed weight
+addresses, quantization metadata, and Decode/Prefill/Decode transitions.

@@ -1984,6 +1984,9 @@ class ExpertOffloadConfig:
         # prefetch. Actual demand reclaims them; no extra weight allocation or
         # reduction of num_device_experts/offload_threshold. Zero disables it.
         "exclusive_npu_buffer_ratio": 0.0,
+        # Move prediction planning and empty-slot maintenance to one private
+        # Host worker. False preserves the stream-blocking callback path.
+        "exclusive_async_host_enabled": False,
         "num_device_experts": 32,
         "num_device_layers": 2,
         "expert_map_path": None,
@@ -2081,6 +2084,11 @@ class ExpertOffloadConfig:
             raise ValueError("exclusive_npu_buffer_ratio must be finite and in [0, 1)")
         if npu_ratio and not exclusive:
             raise ValueError("exclusive_npu_buffer_ratio requires exclusive_expert_storage=True")
+        async_host = self.config["exclusive_async_host_enabled"]
+        if not isinstance(async_host, bool):
+            raise TypeError("exclusive_async_host_enabled must be a boolean")
+        if async_host and not exclusive:
+            raise ValueError("exclusive_async_host_enabled requires exclusive_expert_storage=True")
         load_pool = self.config["exclusive_load_pool_enabled"]
         if not isinstance(load_pool, bool):
             raise TypeError("exclusive_load_pool_enabled must be a boolean")

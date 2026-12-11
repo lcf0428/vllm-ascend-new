@@ -1,29 +1,44 @@
-"""Transfer dependencies for the exclusive expert pool, independent of NPU APIs.
+"""Resource-scoped dependencies between exclusive H2D and D2H streams.
 
-The manager supplies a direction-aware submitter. Today both directions select
-load_stream; slot and Host leases also describe the ordering needed by separate
-H2D/D2H streams. A lease covers reads as well as writes: a Host H2D source must
-not become a D2H destination before its last read finishes.
+Leases cover reads as well as writes. Logical ownership changes never permit a
+Host allocation or device slot to be overwritten before its last DMA completes.
 """
 
 
 class ExclusiveTransferFence:
-    def __init__(self, stream, event):
+    def __init__(self, stream, event, dependencies=(), keepalive=None):
         self.stream = stream
         self.event = event
         self.completed = False
+        self.dependencies = tuple(dependencies)
+        self.keepalive = keepalive
 
     def wait_on(self, stream):
         if not self.completed and stream != self.stream:
             stream.wait_event(self.event)
 
+    def query(self):
+        if not self.completed and self.event.query():
+            self.complete()
+        return self.completed
+
     def synchronize(self):
         if not self.completed:
             self.event.synchronize()
-            self.completed = True
+            self.complete()
 
     def complete(self):
-        self.completed = True
+        # Completion also proves every predecessor finished. Keep event and
+        # tensor references alive until then; use iteration for long DMA chains.
+        pending = [self]
+        while pending:
+            fence = pending.pop()
+            if fence.completed:
+                continue
+            fence.completed = True
+            pending.extend(fence.dependencies)
+            fence.dependencies = ()
+            fence.keepalive = None
 
 
 class ExclusiveTransferQueue:
@@ -33,11 +48,23 @@ class ExclusiveTransferQueue:
 
     def enqueue(self, direction, resources, operation):
         resources = tuple(resources)
-        dependencies = tuple(dict.fromkeys(self.leases[key] for key in resources if key in self.leases))
+        dependencies = tuple(
+            dict.fromkeys(
+                self.leases[key] for key in resources if key in self.leases and not self.leases[key].completed
+            )
+        )
         fence = self.submit(direction, dependencies, operation)
         for key in resources:
             self.leases[key] = fence
         return fence
+
+    def ready(self, resources):
+        """Nonblocking test used before queuing speculative work."""
+        return all(self.leases[key].query() for key in resources if key in self.leases)
+
+    def retire_completed(self):
+        completed = {fence for fence in set(self.leases.values()) if fence.query()}
+        self.leases = {key: fence for key, fence in self.leases.items() if fence not in completed}
 
     def complete(self):
         """Only after the owner has drained ALL streams used by this queue."""
