@@ -60,10 +60,11 @@ def test_mxfp4_finalization_preserves_real_nz_slots(monkeypatch):
 @pytest.mark.parametrize("capture", [False, True])
 @pytest.mark.parametrize("shadow_mode,cache_experts", [("off", 0), ("retain", 1), ("retain", 2),
                                                       ("early", 1), ("early", 2)])
-def test_exclusive_swap_repeated_routes(capture, shadow_mode, cache_experts, subscribed_npu_stream):
+def test_exclusive_swap_repeated_routes(capture, shadow_mode, cache_experts, subscribed_npu_stream, fast_path=False):
     torch.npu.set_device(0)
     manager = ExpertOffloadManager.__new__(ExpertOffloadManager)
-    manager.offload_config = SimpleNamespace(shard_per_rank=False, exclusive_host_prefetch_d2h=shadow_mode == "early",
+    manager.offload_config = SimpleNamespace(exclusive_host_fast_path_enabled=fast_path,
+                                            shard_per_rank=False, exclusive_host_prefetch_d2h=shadow_mode == "early",
                                             exclusive_host_prefetch_num=2, cache_stats_log_interval=10000)
     manager.load_stream = torch_npu.npu.Stream()
     manager.h2d_transport = TorchCopyH2DTransport()

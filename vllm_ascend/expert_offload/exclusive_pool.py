@@ -365,7 +365,10 @@ class ExclusiveExpertPool:
 
     @staticmethod
     def layout(bundle):
-        return tuple((name, tuple(t.shape), t.dtype, t.untyped_storage().nbytes())
+        # Strides distinguish equal-shaped logical views with different
+        # physical quant layouts, so their rotating spares cannot be shared.
+        return tuple((name, tuple(t.shape), t.dtype, t.untyped_storage().nbytes(),
+                      tuple(t.stride()) if hasattr(t, "stride") else None)
                      for name, t in sorted(bundle.items()))
 
     def add_layer(self, layer_idx, bundles, mapping, allocate_spare=None):

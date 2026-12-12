@@ -12,6 +12,29 @@ class ExclusiveTransferFence:
         self.completed = False
         self.dependencies = tuple(dependencies)
         self.keepalive = keepalive
+        # Assigned by the optimized submitter under the pool lock.
+        self.sequence = None
+
+    @staticmethod
+    def synchronize_fifos(fences):
+        """Join the latest required event per FIFO, keeping resource edges.
+
+        Sequenced fences must come from the same submitter. Demand-list order
+        need not match submission order. A tail also covers scale refreshes.
+        Never complete earlier fences if their tail synchronization fails.
+        """
+        groups = {}
+        for fence in dict.fromkeys(fences):
+            if fence.completed:
+                continue
+            if fence.sequence is None:
+                fence.synchronize()
+            else:
+                groups.setdefault(fence.stream, []).append(fence)
+        for group in groups.values():
+            max(group, key=lambda fence: fence.sequence).synchronize()
+            for fence in group:
+                fence.complete()
 
     def wait_on(self, stream):
         if not self.completed and stream != self.stream:

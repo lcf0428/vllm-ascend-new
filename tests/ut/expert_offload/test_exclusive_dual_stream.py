@@ -5,6 +5,7 @@ import importlib.util
 import random
 import sys
 import unittest
+from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 from enum import Enum
 from pathlib import Path
@@ -36,6 +37,7 @@ class DelayedEvent:
         return self.done
 
     def synchronize(self):
+        self.engine.event_synchronizations.append(self)
         if self.failure:
             raise RuntimeError("DMA event failure")
         self.engine.until(lambda: self.done)
@@ -60,6 +62,7 @@ class DelayedEngine:
         self.d2h = DelayedStream(self, "d2h")
         self.current = self.h2d
         self.synchronizations = []
+        self.event_synchronizations = []
         self.executed = []
         self.fail_after = None
         self.submitted = 0
@@ -142,11 +145,15 @@ class DualStreamTests(unittest.TestCase):
             ),
             ExclusiveTransferFence=transfer.ExclusiveTransferFence,
             ExclusiveTransferQueue=transfer.ExclusiveTransferQueue,
+            OrderedDict=OrderedDict,
+            EXCLUSIVE_COPY_TASK_VARIANTS=4,
             CpuPrefetchPhase=Mock(),
             logger=Mock(),
             torch=SimpleNamespace(inference_mode=nullcontext),
         )
         names = {
+            "_cached_expert_h2d_task",
+            "_cached_exclusive_d2h_tasks",
             "_exclusive_transfer_stream",
             "_submit_exclusive_transfer",
             "_exclusive_resources_ready",
@@ -356,6 +363,13 @@ class DualStreamTests(unittest.TestCase):
         self.assertEqual(self.engine.synchronizations, ["h2d", "d2h"])
         self.assertFalse(self.engine.h2d.queue or self.engine.d2h.queue)
 
+    def test_required_payloads_use_one_join_per_fifo_only_when_enabled(self):
+        fences = [self.submit(Direction.H2D, slot, self.pool.host[0, eid], eid=eid)
+                  for slot, eid in enumerate((3, 4, 5))]
+        self.manager._wait_exclusive_fences(fences)
+        expected = 1 if getattr(self.manager.offload_config, "exclusive_host_fast_path_enabled", False) else 3
+        self.assertEqual(len(self.engine.event_synchronizations), expected)
+
     def test_required_completion_failure_poisons_pool(self):
         fence = self.submit(Direction.H2D, 0, self.pool.host[0, 3])
         fence.event.failure = True
@@ -443,6 +457,53 @@ class DualStreamTests(unittest.TestCase):
                 self.check_bundle(self.device[key], eid)
         self.assertGreater(self.pool.npu_buffer_stats["zero_capacity"], 0)
         self.assertEqual(self.pool.npu_buffer_stats["prefetch_d2h"], 0)
+
+
+class FastDualStreamTests(DualStreamTests):
+    """Run every adversarial ownership schedule with optimized FIFO joins."""
+
+    def setUp(self):
+        super().setUp()
+        self.manager.offload_config.exclusive_host_fast_path_enabled = True
+
+    def test_latest_required_fifo_event_wins_over_demand_order(self):
+        self.engine.d2h.blocked = True
+        background = self.submit(Direction.D2H, 2, self.pool.npu_host_free[0][0], eid=2)
+        first = self.submit(Direction.H2D, 0, self.pool.host[0, 3], eid=3)
+        last = self.submit(Direction.H2D, 1, self.pool.host[0, 4], eid=4)
+        self.manager._wait_exclusive_fences([last, first, last])
+        self.assertEqual(self.engine.event_synchronizations, [last.event])
+        self.assertTrue(first.completed and last.completed)
+        self.assertFalse(background.completed)
+        self.assertFalse(self.engine.synchronizations)
+
+    def test_mixed_fifos_keep_their_own_required_tails(self):
+        first = self.submit(Direction.D2H, 2, self.pool.npu_host_free[0][0], eid=2)
+        upload = self.submit(Direction.H2D, 0, self.pool.host[0, 3])
+        last = self.submit(Direction.D2H, 2, self.pool.npu_host_free[0][1], eid=2)
+        self.manager._wait_exclusive_fences([first, upload, last])
+        self.assertEqual(set(self.engine.event_synchronizations), {last.event, upload.event})
+        self.assertTrue(first.completed and last.completed and upload.completed)
+
+    def test_required_join_does_not_wait_for_later_unneeded_h2d(self):
+        required = self.submit(Direction.H2D, 0, self.pool.host[0, 3])
+        self.engine.d2h.blocked = True
+        self.submit(Direction.D2H, 2, self.pool.npu_host_free[0][0], eid=2)
+        unneeded = self.submit(Direction.H2D, 2, self.pool.host[0, 4], eid=4)
+        self.manager._wait_exclusive_fences([required])
+        self.assertEqual(self.engine.event_synchronizations, [required.event])
+        self.assertTrue(required.completed)
+        self.assertFalse(unneeded.completed)
+
+    def test_failed_tail_does_not_complete_earlier_fences(self):
+        first = self.submit(Direction.H2D, 0, self.pool.host[0, 3])
+        last = self.submit(Direction.H2D, 1, self.pool.host[0, 4], eid=4)
+        last.event.failure = True
+        with self.assertRaisesRegex(RuntimeError, "DMA event failure"):
+            self.manager._wait_exclusive_fences([first, last])
+        self.assertFalse(first.completed)
+        self.assertFalse(last.completed)
+        self.assertTrue(self.pool.failed)
 
 
 if __name__ == "__main__":

@@ -497,3 +497,167 @@ worker (current graph computation must still finish), repeated eager and graph
 routing with correct/incorrect predictions, full-capacity reclaim, Host-cache
 and early-D2H combinations, two-layer queued graph replays, fixed weight
 addresses, quantization metadata, and Decode/Prefill/Decode transitions.
+
+
+## Optional Host submission fast path
+
+Set `expert_offload_config.exclusive_host_fast_path_enabled=true` to reduce
+Python descriptor construction and required-payload completion calls.
+The default is `false`, preserving the existing exclusive submission/wait path.
+The option requires `exclusive_expert_storage=true`; it is independent of
+Host-cache, early-D2H, NPU-buffer and asynchronous-Host switches.
+
+```json
+{
+  "expert_offload": true,
+  "exclusive_expert_storage": true,
+  "exclusive_host_fast_path_enabled": true
+}
+```
+
+Source views are keyed by physical Host tensor identity and reshape layout,
+rather than the logical expert ID. Destination views remain keyed by layer,
+slot and field. Existing storage/layout signatures invalidate replaced
+allocations; a noncontiguous reshape that would copy is still rebuilt.
+Views retain their owners and observe in-place payload updates.
+
+Immutable H2D and D2H tasks are reused for physical source/destination pairs.
+Each device slot retains at most four recently used Host/layout batch pairs. This avoids
+an experts-by-slots task table, allocates no additional weight buffers, and
+never mutates descriptors held by outstanding DMA. Initialization and close
+clear the caches after the existing stream drains.
+
+On the dual-stream path, each submitted fence receives a monotonic sequence.
+A required-payload join synchronizes the latest **required** event per FIFO,
+then marks earlier required fences complete. Demand-list order is irrelevant;
+later unneeded work is not included. Every original slot and physical-Host
+read/write lease and cross-stream event remains in place, including rotating
+spare H2D-to-D2H edges. The optimization does not replace resource events with
+one global event or drain unrelated background D2H. Failure poisoning and
+partial-submission cleanup remain unchanged.
+
+```bash
+# Original path (also the default)
+bash /data/l00955465/single_weight/run_single_weight.sh --exclusive-host-fast-path false
+
+# Optimized descriptors and required FIFO joins
+bash /data/l00955465/single_weight/run_single_weight.sh --exclusive-host-fast-path true
+
+# Inspect the selected configuration without starting a service
+bash /data/l00955465/single_weight/run_single_weight.sh --exclusive-host-fast-path true --print-exclusive-config
+
+python -m unittest discover -s tests/ut/expert_offload -p 'test_exclusive*.py'
+pytest -q --confcutdir=tests/e2e/nightly/single_node/ops/singlecard_ops \
+    tests/e2e/nightly/single_node/ops/singlecard_ops/test_exclusive_host_fast_path.py
+python benchmarks/benchmark_exclusive_host_fast_path.py --iterations 1000
+```
+
+The benchmark measures descriptor preparation only (including a working set
+larger than the bounded task cache), not model TPOT. Compare fresh full-model
+profiling with identical routes and settings before claiming an end-to-end gain.
+
+The descriptor-only microbenchmark on Ascend 950PR (3,000 preparations per
+repeat, seven repeats) measured approximately 14.8 -> 9.3 microseconds for a
+two-buffer working set, with hot task allocations dropping from eight to zero.
+A cyclic 16-buffer working set that misses the four-pair cache measured
+14.8 -> 17.0 microseconds. Cache reuse therefore matters; the switch is an A/B
+option, and these numbers do not establish full-model TPOT improvement.
+
+## Startup quantization layout prepack
+
+Set `exclusive_quant_layout_prepack_enabled` in `expert_offload_config`:
+
+```json
+{
+  "expert_offload": true,
+  "exclusive_expert_storage": true,
+  "exclusive_quant_layout_prepack_enabled": true
+}
+```
+
+The switch is a boolean, defaults to `false`, and requires
+`exclusive_expert_storage=true`. With `false`, Host quant buffers and typed
+copies retain the existing behavior. It is independent of
+`exclusive_host_fast_path_enabled` and `exclusive_async_host_enabled`.
+
+With `true`, finalization reshapes/reorders each nonresident expert's
+scale/offset/scale-bias buffer on CPU to match the device's logical shape and
+physical strides. This happens before hot preload, Prefill initialization,
+Host workers and graph capture. At most one extra quant tensor is live while
+repacking; resident device parameters and their addresses are unchanged.
+Exchange spares, per-layer Host caches and NPU-prefetch spill buffers preserve
+the same strides. Pool layout keys include strides to prevent incompatible
+cross-layer spare reuse.
+
+Decode H2D/D2H and Prefill H2D/D2D use storage slices only for equal dtype,
+shape and strides with a dense non-overlapping layout. Storage offsets are
+respected, including nonzero device slots. Unsupported or mismatched layouts
+keep typed copies. This removes the runtime MXFP scale layout transpose from
+eligible transfers; it does not remove intentional scale dtype conversions or
+change NZ weight packing. The startup log
+`[EXCLUSIVE-QUANT-LAYOUT] enabled=True repacked_tensors=...` reports the mode.
+
+Validate with identical service arguments and routes, toggling only this
+switch. Compare output correctness and TPOT, and inspect the H2D/D2H streams
+for `Transpose` kernels. Device kernel durations summed across streams are
+not a prediction of wall-clock latency improvement.
+
+
+### Callback-free prediction mailboxes (opt-in)
+
+Set `expert_offload_config.exclusive_prefetch_mailbox_enabled=true` to remove
+the exclusive prediction HostFunc from the compute stream. Default: false.
+The configuration requires `exclusive_async_host_enabled=true`,
+`exclusive_npu_buffer_ratio > 0` with at least one actual buffer slot, and
+`exclusive_host_prefetch_d2h=false`. It supports the existing single-card
+Torch transport and sequential model graph replay. Concurrent replay of the
+same manager on multiple streams is unsupported.
+
+| Mailbox | Async Host | Execution |
+| --- | --- | --- |
+| false | false | Original inline Host callback |
+| false | true | Original ordered snapshot callback and private worker |
+| true | true | Callback-free metadata publication and private worker |
+| true | false | Configuration error |
+
+The prediction kernels and small prediction D2H copies stay on compute.
+An odd sequence publication precedes payload writes; an even publication
+follows them on the same stream. A private C++ reader snapshots coherent
+x86_64 pinned memory and validates the sequence again. There is no HostFunc,
+consumer acknowledgement, external-event wait or graph-tail prefetch join.
+Each capture site has independent staging storage; eager shapes reuse their
+own sites. The fixed bank allows 64 sites per layer and stores metadata only.
+
+Per-layer int64 demand counters are shared across all graph sizes and advance
+on the device on every actual routing invocation. Predictions carry the next
+demand epoch. Routing closes that epoch under the pool lock before planning.
+Uncommitted late predictions are dropped; ownership and upload fences of
+committed copies are published in the same critical section. Routing retains
+only the required weight fences, without joining optional CPU jobs.
+Maintenance is also epoch-tagged, so an old refill cannot retire a new route.
+Optional tasks coalesce to at most one queued job per layer/task kind plus
+one active job. Busy pools or unavailable resources cause speculation to yield.
+
+The native source is shipped in the package and built once per manager using
+`c++ -std=c++17` in a process-private temporary directory before capture.
+No external user library, CPU affinity, taskqueue setting or server-wide
+environment is changed. It adds a native polling consumer and reuses the
+existing Host planning worker. Cold phase transitions pause dispatch while
+draining worker/DMA; shutdown retires producers before freeing pinned buffers.
+
+Deployment example (inside the container):
+
+```bash
+bash /data/l00955465/single_weight/run_single_weight.sh   --exclusive-async-host true --exclusive-prefetch-mailbox true
+```
+
+The launcher defaults the new option to false. Its async option now controls
+the actual JSON rather than being ignored by a hardcoded true; its default
+remains true to preserve the previous effective service behavior.
+`--print-exclusive-config` checks the combination without starting vLLM.
+
+Validation includes native snapshot/epoch tests, blocked-consumer and
+blocked-worker graph tests, repeated graph-size changes, and exact expert
+weight/scale checks with both descriptor paths. Use
+`benchmarks/benchmark_exclusive_prefetch_mailbox.py` for a metadata-only
+comparison; this does not measure model TPOT or guarantee an end-to-end gain.

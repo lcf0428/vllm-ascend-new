@@ -26,6 +26,7 @@ from vllm_ascend.expert_offload.cpu_prefetch_diagnostics import (
     Phase as CpuPrefetchPhase,
 )
 from vllm_ascend.expert_offload.decode_stats import get_decode_stats
+from vllm_ascend.expert_offload.exclusive_copy import EXCLUSIVE_COPY_TASK_VARIANTS, ExclusiveCopyDescriptorCache
 from vllm_ascend.expert_offload.exclusive_host_worker import ExclusiveHostWorker
 from vllm_ascend.expert_offload.exclusive_transfer import ExclusiveTransferFence, ExclusiveTransferQueue
 from vllm_ascend.expert_offload.expert_predictor import maybe_create_driver
@@ -39,6 +40,7 @@ from vllm_ascend.expert_offload.h2d_transfer import (
 from vllm_ascend.expert_offload.load_buffer_pool import LoadBufferPool
 from vllm_ascend.expert_offload.lrc_policy import LRCExpertCachePolicy
 from vllm_ascend.expert_offload.native_mxfp4_h2d import NativeExpertUploadTask, NativeMXFP4H2DTransport
+from vllm_ascend.expert_offload.quant_layout import dense_quant_storage, quant_copy_views
 from vllm_ascend.ops.fused_moe.experts_selector import (
     commit_expert_substitutions,
     maybe_prune_topk_experts,
@@ -287,6 +289,7 @@ class ExpertOffloadManager:
         self.load_stream = torch_npu.npu.Stream()
         self._exclusive_d2h_stream = None
         self._exclusive_host_worker = None
+        self._exclusive_prefetch_mailbox = None
         # Side stream for the prefill delta D2D tasks (decode slots -> pool):
         # they write expert rows disjoint from the H2D batch on the load
         # stream, so they run in parallel with it and join back before the
@@ -1064,6 +1067,7 @@ class ExpertOffloadManager:
         t6 = time.perf_counter()
         self._init_exclusive_host_prefetch(model, num_moe_layers)
         self._init_exclusive_host_worker()
+        self._init_exclusive_prefetch_mailbox(num_moe_layers)
         if self.offload_config.expert_prefetch_enabled:
             self.register_gate_weights(model)
             # Pinned staging buffer for graph-mode prefetch: trigger_next_
@@ -1174,24 +1178,64 @@ class ExpertOffloadManager:
             t7 - t0,
         )
 
+    def _prepare_exclusive_quant_layouts(self, layer, fields):
+        """Repack one Host quant tensor at a time before pool adoption/capture.
+
+        Keep the device's logical shape and strides, as in the single-rank
+        MXFP loader. CPU copy_ performs any layout conversion here; subsequent
+        H2D/D2H can preserve the device bytes directly. Resident slots are never
+        replaced, and the extra startup allocation is bounded to one tensor.
+        """
+        repacked = 0
+        for name, values in fields.items():
+            if name in ("w13", "w2"):
+                continue
+            destination = getattr(layer, name)[0]
+            if dense_quant_storage(destination) is None:
+                continue
+            for eid, tensor in enumerate(values):
+                if tensor is None:
+                    continue
+                if tensor.dtype != destination.dtype:
+                    raise ValueError(f"Exclusive storage requires matching Host/device quant dtype: {name}")
+                source = tensor.reshape(destination.shape)
+                if source.stride() == destination.stride():
+                    values[eid] = source
+                    continue
+                packed = self._allocate_expert_host_tensor(destination.shape, tensor.dtype)
+                packed = packed.as_strided(destination.shape, destination.stride())
+                packed.copy_(source)
+                values[eid] = packed
+                repacked += 1
+        return repacked
+
     def _init_exclusive_storage(self):
         from vllm_ascend.expert_offload.exclusive_pool import ExclusiveExpertPool
 
         torch_npu.npu.synchronize()
         self._expert_h2d_views = {}
         self._expert_h2d_tasks = {}
+        self._exclusive_copy_descriptors = None
         self._retired_expert_h2d_views = []
         pool = ExclusiveExpertPool()
+        prepack = getattr(self.offload_config, "exclusive_quant_layout_prepack_enabled", False)
+        repacked = 0
 
         def allocate_spare(template):
-            return {name: self._allocate_expert_host_tensor(t.shape, t.dtype)
-                    for name, t in template.items()}
+            result = {name: self._allocate_expert_host_tensor(t.shape, t.dtype)
+                      for name, t in template.items()}
+            if prepack:
+                result = {name: tensor.as_strided(template[name].shape, template[name].stride())
+                          for name, tensor in result.items()}
+            return result
 
         for idx, layer in enumerate(self.moe_layers):
             fields = {"w13": self.w13_weights_cpu[idx], "w2": self.w2_weights_cpu[idx]}
             for buffers in (self.scale_cpu_buffers, self.offset_cpu_buffers, self.scale_bias_cpu_buffers):
                 fields.update({name: layers[idx] for name, layers in buffers.items()
                                if idx < len(layers) and layers[idx]})
+            if prepack:
+                repacked += self._prepare_exclusive_quant_layouts(layer, fields)
             bundles = [None if fields["w13"][eid] is None else
                        {name: values[eid] for name, values in fields.items()}
                        for eid in range(self.num_total_experts)]
@@ -1199,7 +1243,7 @@ class ExpertOffloadManager:
             for name, tensor in template.items():
                 if name not in ("w13", "w2") and tensor.dtype != getattr(layer, name).dtype:
                     raise ValueError(f"Exclusive storage requires matching Host/device quant dtype: {name}")
-                if not tensor.is_contiguous():
+                if not tensor.is_contiguous() and not (prepack and dense_quant_storage(tensor) is not None):
                     raise ValueError(f"Exclusive Host slots must be contiguous: {name}")
             pool.add_layer(idx, bundles, layer.log2phy.cpu().tolist(), allocate_spare=allocate_spare)
             for values in fields.values():
@@ -1225,6 +1269,11 @@ class ExpertOffloadManager:
                         ratio, pool.npu_buffer_limits, dual_stream, pool.npu_host_capacity_bytes,
                         self.offload_threshold)
         self._exclusive_pool = pool
+        logger.info("[EXCLUSIVE-QUANT-LAYOUT] enabled=%s repacked_tensors=%d", prepack, repacked)
+        logger.info("[EXCLUSIVE-HOST-FAST-PATH] enabled=%s task_variants_per_slot=%d fifo_tail_wait=%s",
+                    getattr(self.offload_config, "exclusive_host_fast_path_enabled", False),
+                    EXCLUSIVE_COPY_TASK_VARIANTS,
+                    getattr(self.offload_config, "exclusive_host_fast_path_enabled", False))
         host_bytes = self._cpu_tensor_storage_bytes((pool.host, pool.spares, pool.shadow_free, pool.npu_host_free))
         logger.info("[EXPERT-EXCLUSIVE] host_bytes=%d exchange_layouts=%d "
                     "direct_placement=true conversion_batch_experts=1", host_bytes, len(pool.spares))
@@ -1256,7 +1305,68 @@ class ExpertOffloadManager:
         self._exclusive_pool.failed = True
         logger.error("[EXCLUSIVE-ASYNC-HOST] worker failed: %s", error)
 
-    def _drain_exclusive_host_work(self):
+    def _init_exclusive_prefetch_mailbox(self, num_moe_layers):
+        if not getattr(self.offload_config, "exclusive_prefetch_mailbox_enabled", False):
+            return
+        if self._exclusive_host_worker is None:
+            raise RuntimeError("Exclusive mailbox requires the private Host worker")
+        if not any(self._exclusive_pool.npu_buffer_limits.values()):
+            raise ValueError("Exclusive mailbox requires at least one NPU prefetch buffer")
+        from vllm_ascend.expert_offload.exclusive_prefetch_mailbox import ExclusivePrefetchMailbox
+
+        self._exclusive_prefetch_mailbox = ExclusivePrefetchMailbox(
+            device=self.load_stream.device,
+            layers=num_moe_layers,
+            rows=min(self.offload_threshold, self.offload_config.exclusive_host_prefetch_tokens),
+            width=self.topk,
+            on_prediction=self._queue_exclusive_mailbox_prefetch,
+            on_error=self._exclusive_host_worker_failed,
+        )
+        logger.info("[EXCLUSIVE-MAILBOX] enabled=true compute_host_callback=false latest_wins=true")
+
+    def _queue_exclusive_mailbox_prefetch(self, layer_idx, epoch, ids, weights):
+        self._exclusive_host_worker.submit_latest(
+            layer_idx,
+            ("prefetch", layer_idx),
+            lambda: self._exclusive_mailbox_prefetch(layer_idx, epoch, ids, weights),
+        )
+
+    def _exclusive_mailbox_prefetch(self, layer_idx, epoch, ids, weights):
+        # Parse/rank CPU metadata before trying the shared pool lock. Optional
+        # work yields to demand and never waits for a busy pool or DMA lease.
+        scores = {}
+        for id_row, weight_row in zip(ids.tolist(), weights.tolist()):
+            for eid, weight in zip(id_row, weight_row):
+                if 0 <= eid < self.num_total_experts:
+                    scores[eid] = max(scores.get(eid, float("-inf")), float(weight))
+        pool, mailbox = self._exclusive_pool, self._exclusive_prefetch_mailbox
+        if not pool.lock.acquire(blocking=False):
+            mailbox.stats["busy"] += 1
+            return
+        try:
+            if not mailbox.can_prefetch(layer_idx, epoch):
+                return
+            with torch.inference_mode(), torch_npu.npu.stream(self.load_stream):
+                self._retire_exclusive_transfers()
+                loads = self._select_exclusive_npu_prefetch(layer_idx, None, None, scores=scores)
+                self._exclusive_swap_batch(self.moe_layers[layer_idx], layer_idx, loads, prefetch=True)
+                # Pool ownership and upload fences are now published together.
+                mailbox.stats["committed"] += bool(loads)
+        finally:
+            pool.lock.release()
+
+    def _maintain_exclusive_mailbox_buffers(self, layer, layer_idx, epoch):
+        pool, mailbox = self._exclusive_pool, self._exclusive_prefetch_mailbox
+        if not pool.lock.acquire(blocking=False):
+            mailbox.stats["maintenance_skipped"] += 1
+            return
+        try:
+            if mailbox.can_maintain(layer_idx, epoch):
+                self._maintain_exclusive_npu_buffers_background(layer, layer_idx)
+        finally:
+            pool.lock.release()
+
+    def _drain_exclusive_host_work(self, *, close_mailbox=False):
         worker = getattr(self, "_exclusive_host_worker", None)
         if worker is not None:
             # Replay may be launched from a stream other than its capture
@@ -1264,8 +1374,19 @@ class ExpertOffloadManager:
             # process/device finish publishing. Cold phase transitions/shutdown
             # only: never synchronize the device from a replay callback.
             torch.npu.synchronize(self.load_stream.device)
-            worker.drain()
-            self._synchronize_h2d()
+            mailbox = getattr(self, "_exclusive_prefetch_mailbox", None)
+            if mailbox is not None:
+                mailbox.pause()
+            try:
+                worker.drain()
+                self._synchronize_h2d()
+            finally:
+                if mailbox is not None:
+                    if close_mailbox:
+                        mailbox.close()
+                        logger.info("[EXCLUSIVE-MAILBOX] final counters=%s", mailbox.stats)
+                    else:
+                        mailbox.resume()
 
     def _queue_exclusive_host_prefetch(self, args):
         layer_idx, ids_h, weights_h = args
@@ -1302,7 +1423,12 @@ class ExpertOffloadManager:
             operation()
             event = torch_npu.npu.Event()
             stream.record_event(event)
-        return ExclusiveTransferFence(stream, event, dependencies, keepalive=operation)
+        fence = ExclusiveTransferFence(stream, event, dependencies, keepalive=operation)
+        if getattr(self.offload_config, "exclusive_host_fast_path_enabled", False):
+            sequence = getattr(self, "_exclusive_transfer_sequence", 0)
+            self._exclusive_transfer_sequence = sequence + 1
+            fence.sequence = sequence
+        return fence
 
     def _exclusive_resources_ready(self, resources):
         queue = getattr(self, "_exclusive_transfers", None)
@@ -1322,9 +1448,12 @@ class ExpertOffloadManager:
         for slot, eid, bundle in plan:
             copies = self._build_expert_h2d_tasks(layer, layer_idx, eid, slot, host_bundle=bundle)
             if direction == CopyDirection.D2H:
-                copies = [H2DCopyTask(t.destination, t.source, t.nbytes,
-                                      name="exclusive-refill-" + t.name, direction=CopyDirection.D2H)
-                          for t in copies]
+                if getattr(self.offload_config, "exclusive_host_fast_path_enabled", False):
+                    copies = self._cached_exclusive_d2h_tasks(copies)
+                else:
+                    copies = [H2DCopyTask(t.destination, t.source, t.nbytes,
+                                          name="exclusive-refill-" + t.name, direction=CopyDirection.D2H)
+                              for t in copies]
 
             def operation(copies=copies, slot=slot):
                 self._get_h2d_transport().copy_batch(copies)
@@ -1351,8 +1480,11 @@ class ExpertOffloadManager:
     def _wait_exclusive_fences(self, fences):
         """Join required payloads, leaving unrelated background D2H in flight."""
         try:
-            for fence in dict.fromkeys(fences):
-                fence.synchronize()
+            if getattr(self.offload_config, "exclusive_host_fast_path_enabled", False):
+                ExclusiveTransferFence.synchronize_fifos(fences)
+            else:
+                for fence in dict.fromkeys(fences):
+                    fence.synchronize()
             self._retire_exclusive_transfers()
         except BaseException:
             with self._exclusive_pool.lock:
@@ -1407,9 +1539,12 @@ class ExpertOffloadManager:
                     reverse = self._build_expert_h2d_tasks(
                         layer, layer_idx, step.incoming, step.slot, host_bundle=step.destination
                     )
-                    tasks.extend(H2DCopyTask(t.destination, t.source, t.nbytes,
-                                             name="exclusive-evict-" + t.name, direction=CopyDirection.D2H)
-                                 for t in reverse)
+                    if getattr(self.offload_config, "exclusive_host_fast_path_enabled", False):
+                        tasks.extend(self._cached_exclusive_d2h_tasks(reverse))
+                    else:
+                        tasks.extend(H2DCopyTask(t.destination, t.source, t.nbytes,
+                                                 name="exclusive-evict-" + t.name, direction=CopyDirection.D2H)
+                                     for t in reverse)
                 tasks.extend(self._build_expert_h2d_tasks(
                     layer, layer_idx, step.incoming, step.slot, host_bundle=step.source
                 ))
@@ -2269,6 +2404,8 @@ class ExpertOffloadManager:
             else:
                 source = self._shared_h2d_source(layer_idx, source_eid, attr_name)
                 nbytes = dst.numel() * dst.element_size()
+            if getattr(self.offload_config, "exclusive_quant_layout_prepack_enabled", False):
+                source, dst = quant_copy_views(source, dst)
             tasks.append(
                 H2DCopyTask(
                     source=source,
@@ -2501,11 +2638,14 @@ class ExpertOffloadManager:
         for name, source, destination in self._prefill_device_components(
             layer_idx, pool_slot, source_slot, destination_slot, include_weights=False
         ):
+            nbytes = source.numel() * source.element_size()
+            if getattr(self.offload_config, "exclusive_quant_layout_prepack_enabled", False):
+                source, destination = quant_copy_views(source, destination)
             tasks.append(
                 H2DCopyTask(
                     source=source,
                     destination=destination,
-                    nbytes=source.numel() * source.element_size(),
+                    nbytes=nbytes,
                     name=(
                         f"prefill-local-d2d-{name}[L{layer_idx},"
                         f"E{expert_id},S{source_slot}->P{pool_slot}:"
@@ -3161,6 +3301,12 @@ class ExpertOffloadManager:
             topk_ids_gt_h,
             prune_debug_h,
         )
+        mailbox = getattr(self, "_exclusive_prefetch_mailbox", None)
+        if mailbox is not None:
+            # The captured device counter advances on EVERY replay, shared by
+            # all graph sizes. The ordered reactive callback owns this CPU view.
+            epoch_h = mailbox.stage_demand(layer_idx, capturing=bool(_EXTRA_CTX.capturing))
+            args += (epoch_h,)
         # launch the guarded wrapper — see _note_cb_failure.
         if _EXTRA_CTX.capturing:
             torch_npu.npu._launch_host_func(
@@ -3611,6 +3757,10 @@ class ExpertOffloadManager:
                     nbytes = dst.numel() * dst.element_size()
                 else:
                     continue
+                if host_bundle is not None and getattr(
+                    self.offload_config, "exclusive_quant_layout_prepack_enabled", False
+                ):
+                    source, dst = quant_copy_views(source, dst)
                 tasks.append(
                     self._cached_expert_h2d_task(
                         (layer_idx, slot, attr_name),
@@ -4075,7 +4225,7 @@ class ExpertOffloadManager:
         """Release H2D backend resources; safe to call more than once."""
         host_worker = getattr(self, "_exclusive_host_worker", None)
         if host_worker is not None:
-            self._drain_exclusive_host_work()
+            self._drain_exclusive_host_work(close_mailbox=True)
             host_worker.close()
             atexit.unregister(self.close)
             self._exclusive_host_worker = None
@@ -4115,6 +4265,9 @@ class ExpertOffloadManager:
         getattr(self, "_expert_h2d_views", {}).clear()
         getattr(self, "_retired_expert_h2d_views", []).clear()
         getattr(self, "_expert_h2d_tasks", {}).clear()
+        descriptors = getattr(self, "_exclusive_copy_descriptors", None)
+        if descriptors is not None:
+            descriptors.clear()
 
     def _cached_expert_h2d_view(self, key, owner, kind, argument=None):
         """Reuse metadata views, never expert contents or routing values.
@@ -4184,6 +4337,16 @@ class ExpertOffloadManager:
             cache[key] = task
         return task
 
+    def _cached_exclusive_d2h_tasks(self, copies):
+        reverse = getattr(copies, "reverse_copy_tasks", None)
+        if reverse is not None:
+            return reverse()
+        return [
+            H2DCopyTask(task.destination, task.source, task.nbytes,
+                        name="exclusive-d2h-" + task.name, direction=CopyDirection.D2H)
+            for task in copies
+        ]
+
     def _build_expert_h2d_tasks(self, layer, layer_idx, eid, slot, host_bundle=None) -> list[H2DCopyTask]:
         """Build format-preserving weight and quant H2D tasks for one expert."""
         if host_bundle is None and getattr(self, "_exclusive_pool", None) is not None:
@@ -4194,6 +4357,13 @@ class ExpertOffloadManager:
                 layer.w13_weight_scale, layer.w2_weight_scale, slot,
                 f"native-decode[L{layer_idx},E{eid}->S{slot}]",
             )]
+        if host_bundle is not None and getattr(self.offload_config, "exclusive_host_fast_path_enabled", False):
+            cache = getattr(self, "_exclusive_copy_descriptors", None)
+            if cache is None:
+                cache = self._exclusive_copy_descriptors = ExclusiveCopyDescriptorCache(
+                    _expert_weight, torch_npu.get_npu_format,
+                )
+            return cache.build(self, layer, layer_idx, slot, host_bundle)
         w13_start = slot * self.w13_expert_size_bytes
         w2_start = slot * self.w2_expert_size_bytes
         w13_dst = self._cached_expert_h2d_view(
@@ -4449,6 +4619,9 @@ class ExpertOffloadManager:
             self._note_cb_failure("update_weights_multi_card")
 
     def _update_weights(self, args):
+        demand_epoch_h = args[-1] if len(args) == 10 else None
+        if demand_epoch_h is not None:
+            args = args[:-1]
         # The reactive form is a 9-tuple. Substitution runs on device in
         # update_weights; topk_ids_gt_h carries the pre-substitution IDs and
         # prune_debug_h carries optional pruning diagnostics. The 6-element
@@ -4472,7 +4645,19 @@ class ExpertOffloadManager:
             ) = args
 
         host_worker = getattr(self, "_exclusive_host_worker", None)
-        if host_worker is not None:
+        mailbox = getattr(self, "_exclusive_prefetch_mailbox", None)
+        demand_epoch = None
+        if mailbox is not None:
+            if demand_epoch_h is None or is_prefetch:
+                raise RuntimeError("Mailbox routing requires an ordered demand epoch")
+            host_worker.raise_if_failed()
+            # Reading a CPU scalar is safe: its D2H precedes this callback.
+            demand_epoch = int(demand_epoch_h.item())
+            with self._exclusive_pool.lock:
+                mailbox.demand_started(layer_idx, demand_epoch)
+            # No wait_layer(): uncommitted predictions can be late and dropped.
+            # An already committed upload is joined only if routing needs it.
+        elif host_worker is not None:
             # Join Host state before taking pool.lock. The worker may need the
             # lock to finish this layer; DMA itself is joined by existing fences.
             host_worker.wait_layer(layer_idx)
@@ -4821,7 +5006,12 @@ class ExpertOffloadManager:
             if npu_buffers and not is_prefetch:
                 # Current routing is authoritative. Only unused slots retire,
                 # so these D2H reads overlap GMM without a compute-stream wait.
-                if host_worker is not None:
+                if mailbox is not None:
+                    host_worker.submit_latest(
+                        layer_idx, ("maintenance", layer_idx),
+                        lambda: self._maintain_exclusive_mailbox_buffers(layer, layer_idx, demand_epoch),
+                    )
+                elif host_worker is not None:
                     host_worker.submit(
                         layer_idx, lambda: self._maintain_exclusive_npu_buffers_background(layer, layer_idx),
                     )
@@ -4962,6 +5152,10 @@ class ExpertOffloadManager:
         if predicted is None:
             return
         weights, ids = predicted
+        mailbox = getattr(self, "_exclusive_prefetch_mailbox", None)
+        if mailbox is not None:
+            mailbox.publish(target_idx, ids, weights, capturing=bool(_EXTRA_CTX.capturing))
+            return
         rows, width = ids.shape
         ids_buffer, weights_buffer = self._exclusive_prediction_buffers[target_idx]
         ids_h = ids_buffer[:rows, :width]
@@ -5000,7 +5194,7 @@ class ExpertOffloadManager:
         return [eid for slot, eid in sorted(owners.items(), reverse=True)
                 if eid not in scores][:len(predicted_misses)]
 
-    def _select_exclusive_npu_prefetch(self, layer_idx, ids_h, weights_h):
+    def _select_exclusive_npu_prefetch(self, layer_idx, ids_h, weights_h, *, scores=None):
         """Only ready empty buffers: speculative waits must not block H2D's FIFO."""
         pool = self._exclusive_pool
         slots = [slot for slot in sorted(pool.npu_empty[layer_idx], reverse=True)
@@ -5009,11 +5203,12 @@ class ExpertOffloadManager:
         limit = min(self.topk, self.offload_config.exclusive_host_prefetch_num, available)
         if limit <= 0:
             return []
-        scores = {}
-        for ids, weights in zip(ids_h.tolist(), weights_h.tolist()):
-            for eid, weight in zip(ids, weights):
-                if 0 <= eid < self.num_total_experts:
-                    scores[eid] = max(scores.get(eid, float("-inf")), float(weight))
+        if scores is None:
+            scores = {}
+            for ids, weights in zip(ids_h.tolist(), weights_h.tolist()):
+                for eid, weight in zip(ids, weights):
+                    if 0 <= eid < self.num_total_experts:
+                        scores[eid] = max(scores.get(eid, float("-inf")), float(weight))
         resident = {eid for (idx, slot), eid in pool.resident.items() if idx == layer_idx}
         incoming = sorted((eid for eid in scores if eid not in resident
                            and self._exclusive_resources_ready((("host", id(pool.host[layer_idx, eid])),))),
@@ -5035,9 +5230,12 @@ class ExpertOffloadManager:
             tasks = []
             for slot, eid, buffer in plan:
                 reverse = self._build_expert_h2d_tasks(layer, layer_idx, eid, slot, host_bundle=buffer)
-                tasks.extend(H2DCopyTask(t.destination, t.source, t.nbytes,
-                                         name="exclusive-backup-" + t.name, direction=CopyDirection.D2H)
-                             for t in reverse)
+                if getattr(self.offload_config, "exclusive_host_fast_path_enabled", False):
+                    tasks.extend(self._cached_exclusive_d2h_tasks(reverse))
+                else:
+                    tasks.extend(H2DCopyTask(t.destination, t.source, t.nbytes,
+                                             name="exclusive-backup-" + t.name, direction=CopyDirection.D2H)
+                                 for t in reverse)
             return tasks
         def enqueue_backups(prepared):
             if npu_buffers:

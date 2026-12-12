@@ -146,6 +146,7 @@ class ExclusivePoolTests(unittest.TestCase):
             for item in batch:
                 item.destination.copy_(item.source)
         manager = SimpleNamespace(
+            offload_config=SimpleNamespace(),
             _exclusive_pool=self.pool, _build_expert_h2d_tasks=tasks, load_stream=object(),
             _get_h2d_transport=lambda: SimpleNamespace(copy_batch=copy_batch),
             _synchronize_h2d=lambda: events.append("sync"),
@@ -321,6 +322,7 @@ class ExclusivePoolTests(unittest.TestCase):
             for t in pending:
                 t.destination.copy_(t.source)
         manager = SimpleNamespace(
+            offload_config=SimpleNamespace(),
             _exclusive_pool=self.pool, load_stream=object(), _build_expert_h2d_tasks=build,
             _get_h2d_transport=lambda: SimpleNamespace(copy_batch=enqueue), _synchronize_h2d=synchronize,
             _refresh_expert_fp32_scale=lambda *args: events.append("scale"))
@@ -381,6 +383,12 @@ class ExclusivePoolTests(unittest.TestCase):
         self.assertFalse(config_type({}).exclusive_host_prefetch_d2h)
         self.assertEqual(config_type({}).exclusive_npu_buffer_ratio, 0.0)
         self.assertFalse(config_type({}).exclusive_async_host_enabled)
+        self.assertFalse(config_type({}).exclusive_host_fast_path_enabled)
+        for value in (None, 0, 1, "true"):
+            with self.subTest(fast_path=value), self.assertRaises(TypeError):
+                config_type({"exclusive_host_fast_path_enabled": value})
+        with self.assertRaisesRegex(ValueError, "requires exclusive_expert_storage"):
+            config_type({"exclusive_host_fast_path_enabled": True})
         for value in (None, 0, 1, "true"):
             with self.subTest(async_host=value), self.assertRaises(TypeError):
                 config_type({"exclusive_async_host_enabled": value})
@@ -391,6 +399,7 @@ class ExclusivePoolTests(unittest.TestCase):
         self.assertEqual(config_type({}).exclusive_host_prefetch_tokens, 1)
         valid = {"expert_offload": True, "exclusive_expert_storage": True}
         self.assertTrue(config_type(valid).prefill_delta_load)
+        self.assertTrue(config_type(valid | {"exclusive_host_fast_path_enabled": True}).exclusive_host_fast_path_enabled)
         self.assertTrue(config_type(valid | {"exclusive_async_host_enabled": True}).exclusive_async_host_enabled)
         dynamic = config_type(valid | {"exclusive_npu_buffer_ratio": 0.25, "num_device_experts": [4, 8]})
         self.assertEqual(dynamic.num_device_experts, [4, 8])

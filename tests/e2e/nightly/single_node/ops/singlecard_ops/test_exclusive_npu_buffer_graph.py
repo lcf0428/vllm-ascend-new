@@ -13,7 +13,9 @@ from vllm_ascend.expert_offload.h2d_transfer import CopyDirection, TorchCopyH2DT
 
 @pytest.mark.parametrize("capture", [False, True])
 @pytest.mark.parametrize("early_d2h", [False, True])
-def test_dynamic_npu_buffers_reclaim_full_capacity(capture, early_d2h, host_cache=True, async_host=False):
+def test_dynamic_npu_buffers_reclaim_full_capacity(
+    capture, early_d2h, host_cache=True, async_host=False, fast_path=False,
+):
     torch.npu.set_device(0)
     fields = ("w13", "w2", "w13_weight_scale", "w2_weight_scale")
     weights = [
@@ -33,6 +35,7 @@ def test_dynamic_npu_buffers_reclaim_full_capacity(capture, early_d2h, host_cach
         experts_pruning_enabled=False,
         exclusive_host_prefetch_enabled=host_cache,
         exclusive_async_host_enabled=async_host,
+        exclusive_host_fast_path_enabled=fast_path,
         exclusive_host_prefetch_d2h=early_d2h,
         exclusive_host_prefetch_num=2,
         cache_stats_log_interval=10000,

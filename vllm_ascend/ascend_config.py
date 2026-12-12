@@ -1987,6 +1987,16 @@ class ExpertOffloadConfig:
         # Move prediction planning and empty-slot maintenance to one private
         # Host worker. False preserves the stream-blocking callback path.
         "exclusive_async_host_enabled": False,
+        # Publish predictions to a pinned mailbox, with no prefetch HostFunc
+        # or CPU completion wait on compute. Requires the private Host worker.
+        "exclusive_prefetch_mailbox_enabled": False,
+        # Cache physical Host/slot copy descriptors and join required DMA at
+        # one tail event per FIFO. False retains the existing submission path.
+        "exclusive_host_fast_path_enabled": False,
+        # At startup, store Host quantization attributes with device strides.
+        # Matching dense layouts then use byte DMA without runtime transposes.
+        # Independent of the Host descriptor/worker optimizations; opt-in only.
+        "exclusive_quant_layout_prepack_enabled": False,
         "num_device_experts": 32,
         "num_device_layers": 2,
         "expert_map_path": None,
@@ -2089,6 +2099,26 @@ class ExpertOffloadConfig:
             raise TypeError("exclusive_async_host_enabled must be a boolean")
         if async_host and not exclusive:
             raise ValueError("exclusive_async_host_enabled requires exclusive_expert_storage=True")
+        mailbox = self.config["exclusive_prefetch_mailbox_enabled"]
+        if not isinstance(mailbox, bool):
+            raise TypeError("exclusive_prefetch_mailbox_enabled must be a boolean")
+        if mailbox:
+            if not async_host:
+                raise ValueError("exclusive_prefetch_mailbox_enabled requires exclusive_async_host_enabled=True")
+            if not npu_ratio:
+                raise ValueError("exclusive_prefetch_mailbox_enabled requires exclusive_npu_buffer_ratio > 0")
+            if early_d2h:
+                raise ValueError("exclusive_prefetch_mailbox_enabled requires exclusive_host_prefetch_d2h=False")
+        fast_path = self.config["exclusive_host_fast_path_enabled"]
+        if not isinstance(fast_path, bool):
+            raise TypeError("exclusive_host_fast_path_enabled must be a boolean")
+        if fast_path and not exclusive:
+            raise ValueError("exclusive_host_fast_path_enabled requires exclusive_expert_storage=True")
+        quant_prepack = self.config["exclusive_quant_layout_prepack_enabled"]
+        if not isinstance(quant_prepack, bool):
+            raise TypeError("exclusive_quant_layout_prepack_enabled must be a boolean")
+        if quant_prepack and not exclusive:
+            raise ValueError("exclusive_quant_layout_prepack_enabled requires exclusive_expert_storage=True")
         load_pool = self.config["exclusive_load_pool_enabled"]
         if not isinstance(load_pool, bool):
             raise TypeError("exclusive_load_pool_enabled must be a boolean")

@@ -1,8 +1,9 @@
 """Instance-owned Host work queue for exclusive expert storage.
 
-Only the stream-ordered producer callback snapshots and submits predictions.
-All planning/DMA submission runs on the worker. Reactive callbacks join their
-layer BEFORE taking the pool lock; DMA completion remains resource-fenced.
+The legacy stream callback snapshots predictions; optional native mailboxes
+publish already-owned snapshots. Planning/DMA submission runs on this worker.
+Legacy callbacks join their layer before the pool lock; mailbox routing uses
+demand epochs instead. DMA completion always remains resource-fenced.
 This module deliberately has no accelerator dependency.
 """
 
@@ -18,6 +19,7 @@ class ExclusiveHostWorker:
         self._condition = threading.Condition()
         self._queue = deque()
         self._pending = {}
+        self._optional = {}
         self._error = None
         self._closing = False
         self._closed = False
@@ -45,6 +47,28 @@ class ExclusiveHostWorker:
             self._pending[layer_idx] = self._pending.get(layer_idx, 0) + 1
             self._queue.append((layer_idx, operation))
             self._condition.notify_all()
+
+    def raise_if_failed(self):
+        with self._condition:
+            self._raise_if_failed()
+
+    def submit_latest(self, layer_idx: int, key, operation: Callable[[], None]):
+        """Bound optional work to one queued job per key, plus an active job."""
+        with self._condition:
+            self._raise_if_failed()
+            if self._closing:
+                raise RuntimeError("Exclusive Host worker is closing")
+            queued = key in self._optional
+            self._optional[key] = operation
+            if not queued:
+                self._pending[layer_idx] = self._pending.get(layer_idx, 0) + 1
+                self._queue.append((layer_idx, lambda: self._run_latest(key)))
+                self._condition.notify_all()
+
+    def _run_latest(self, key):
+        with self._condition:
+            operation = self._optional.pop(key)
+        operation()
 
     def wait_layer(self, layer_idx: int):
         """Publish this layer's queued state before reactive planning touches it."""
@@ -94,6 +118,7 @@ class ExclusiveHostWorker:
                 with self._condition:
                     self._error = error
                     self._queue.clear()
+                    self._optional.clear()
                     self._pending.clear()
                     self._closing = True
                     self._condition.notify_all()

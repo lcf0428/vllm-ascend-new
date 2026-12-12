@@ -4,6 +4,9 @@ import statistics
 import threading
 import time
 
+from types import SimpleNamespace
+
+import pytest
 import torch
 import torch_npu
 
@@ -13,8 +16,9 @@ from vllm_ascend.expert_offload.expert_offload_manager import ExpertOffloadManag
 from vllm_ascend.expert_offload.h2d_transfer import CopyDirection, TorchCopyH2DTransport
 
 
-def make_manager():
+def make_manager(fast_path=False):
     manager = ExpertOffloadManager.__new__(ExpertOffloadManager)
+    manager.offload_config = SimpleNamespace(exclusive_host_fast_path_enabled=fast_path)
     manager.load_stream = torch_npu.npu.Stream()
     manager._exclusive_d2h_stream = torch_npu.npu.Stream()
     manager._exclusive_pool = ExclusiveExpertPool()
@@ -24,9 +28,10 @@ def make_manager():
     return manager
 
 
-def test_required_h2d_progresses_while_unrelated_d2h_is_gated():
+@pytest.mark.parametrize("fast_path", [False, True])
+def test_required_h2d_progresses_while_unrelated_d2h_is_gated(fast_path):
     torch.npu.set_device(0)
-    manager = make_manager()
+    manager = make_manager(fast_path)
     upload_host = torch.full((4096,), 37, dtype=torch.uint8, pin_memory=True)
     download_host = torch.empty_like(upload_host, pin_memory=True)
     download_device = torch.full((4096,), 91, dtype=torch.uint8, device="npu")
